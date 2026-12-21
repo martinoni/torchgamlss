@@ -355,6 +355,50 @@ class DiscretizedDesign:
             blocks.append(block)
         return torch.cat(blocks)
 
+    def __matmul__(self, coefficients: Tensor) -> Tensor:
+        return self.matmul(coefficients)
+
+    @property
+    def ndim(self) -> int:
+        return 2
+
+    def _coefficient_block(
+        self,
+        left: DiscretizedTerm,
+        right: DiscretizedTerm,
+        weights: Tensor,
+    ) -> Tensor:
+        block = self._gram_block(left, right, weights)
+        if left.transform is not None:
+            block = left.transform.mT @ block
+        if right.transform is not None:
+            block = block @ right.transform
+        return block
+
+    def cross_gram(self, other: DiscretizedDesign, weights: Tensor) -> Tensor:
+        """Return ``X.T @ diag(weights) @ Z`` for another design ``Z``.
+
+        Both designs must have been built from the same covariate objects.
+        """
+        if self.covariates.keys() != other.covariates.keys() or any(
+            other.covariates[name] is not covariate
+            for name, covariate in self.covariates.items()
+        ):
+            raise ValueError("designs must share their discretized covariates")
+        self._validate_vector(weights, self.observation_count, "weights")
+        return torch.cat(
+            [
+                torch.cat(
+                    [
+                        self._coefficient_block(left, right, weights)
+                        for right in other.terms
+                    ],
+                    dim=1,
+                )
+                for left in self.terms
+            ]
+        )
+
     def gram(self, weights: Tensor) -> Tensor:
         """Return ``X.T @ diag(weights) @ X``.
 
@@ -365,12 +409,9 @@ class DiscretizedDesign:
         for left_position, left in enumerate(self.terms):
             for right_position in range(left_position, len(self.terms)):
                 right = self.terms[right_position]
-                block = self._gram_block(left, right, weights)
-                if left.transform is not None:
-                    block = left.transform.mT @ block
-                if right.transform is not None:
-                    block = block @ right.transform
-                rows[left_position].append(block)
+                rows[left_position].append(
+                    self._coefficient_block(left, right, weights)
+                )
         full = []
         for left_position in range(len(self.terms)):
             lower = [

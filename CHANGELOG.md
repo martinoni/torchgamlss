@@ -11,6 +11,8 @@ Development cycle toward the third alpha release.
 
 ### Added
 
+- `LAMLControl(discretize=True)` for faster whole-model LAML fits, and
+  `max_values` for opt-in rounding.
 - `RSControl(discretize=True)` for faster RS fits with repeated smooth
   covariate values, and `max_values` for opt-in rounding.
 - `DiscretizedDesign` structured crossproducts and
@@ -100,6 +102,10 @@ Development cycle toward the third alpha release.
 
 ### Fixed
 
+- The LAML criterion no longer jumps when smoothing parameters differ by many
+  orders of magnitude, and the first outer step no longer clamps them to their
+  bounds. Affected fits stopped away from the optimum with
+  `outer_converged=False`.
 - The inner LAML Newton iteration no longer stalls when its predicted
   decrease is below the rounding error of the objective. Such stalls moved
   the criterion to first order and made finite-difference outer Hessians

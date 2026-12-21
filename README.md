@@ -109,7 +109,8 @@ The current implementation contains:
   penalties and null-space-reparameterized linear constraints on CPU or CUDA;
 - low-level discretized designs with structured weighted crossproducts for
   data with repeated or rounded covariate values, and opt-in discretized RS
-  fitting through `RSControl(discretize=True)`;
+  and LAML fitting through `RSControl(discretize=True)` and
+  `LAMLControl(discretize=True)`;
 - full tensor-product smooths and highest-order ANOVA tensor interactions,
   with one penalty per marginal direction, explicit identifiability
   constraints, and `mgcv` algebraic parity;
