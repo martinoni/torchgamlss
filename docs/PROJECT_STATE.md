@@ -932,9 +932,23 @@ coordinates while keeping GIS dependencies outside the numerical core.
 - the correlation range is fixed, not estimated; the CUDA test and the
   GitHub CI have not been run for this slice.
 
+### Phase 12AD — discretized crossproducts implemented locally
+
+- `DiscretizedCovariate`, `DiscretizedTerm`, and `DiscretizedDesign` compute
+  `X beta`, `X' v`, and `X' W X` from marginal bases and index vectors;
+- tensor terms contract one margin at a time; isotropic multivariate terms
+  index their locations jointly;
+- exact indexing is the default and rounding is opt-in;
+- full-grid, half-aggregated, and chunked-row routes are each tested against
+  the dense design, including negative weights;
+- measured CPU gains and their limits are in
+  [`DISCRETIZATION.md`](DISCRETIZATION.md);
+- fitting algorithms do not use the module yet. RS backfitting requests one
+  term at a time, so the additive update must be assembled jointly to benefit.
+
 ### Later slices
 
-1. discretized marginal bases and structured crossproducts;
+1. discretized execution inside RS, CG, and LAML;
 2. unconditional inference and smoothing-uncertainty-aware information
    criteria;
 3. basis-dimension, concurvity, rank, and conditioning diagnostics.
@@ -967,7 +981,7 @@ whose internal representation is already available.
 
 ## Resume point
 
-The next technical slice should implement discretized marginal bases and
-structured crossproducts, starting from a measured dense baseline. Rebase onto
+The next technical slice should use `DiscretizedDesign` in a fixed-lambda RS
+update and compare it with the dense RS path. Rebase onto
 `main` only after stacked dependencies merge. Do not merge any existing draft
 PR without explicit user authorization.
