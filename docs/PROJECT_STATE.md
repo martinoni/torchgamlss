@@ -1,6 +1,6 @@
 # Project state and handoff
 
-Last updated: 2026-08-08, America/Sao_Paulo.
+Last updated: 2026-12-21, America/Sao_Paulo.
 
 This file is the persistent project memory for decisions that should survive a
 conversation or development-session boundary. Detailed feature tracking remains
@@ -39,6 +39,22 @@ PRs #9, #10, and #11 are based on `main`; PR #12 is stacked on #11, and PR
 random-effect branch is also stacked on #12. Their roadmap edits may need a
 small conflict resolution when merged. Do not combine implementation scopes
 merely to avoid that documentation conflict.
+
+### Local integration of PRs #9, #10, and #13
+
+On 2026-12-21 the three independent lines were combined in a local worktree
+based on `agent/tensor-product-smooths`, which already contains #11 and #12.
+Nothing was merged into `main`.
+
+- conflicts were limited to documentation, CI, exports, imports, and the
+  installation smoke test; both sides were retained;
+- `tests/test_cross_feature_integration.py` covers inflated families and
+  mixtures combined with `te()`, `pbz()`, `tp()`, and `mrf()`;
+- mixture EM now monitors the penalized deviance; the previous unpenalized
+  check could abort valid smooth fits;
+- whole-model LAML rejects inflated and mixture families explicitly, and
+  mixtures still require fixed smoothing parameters;
+- CUDA tests and the R reference gates were not rerun in this environment.
 
 ## Accepted `mgcv` and `bam` decisions
 

@@ -98,8 +98,12 @@ fit.effective_counts
 fit.effective_proportions
 ```
 
-The deviance is checked after every M-step and is not allowed to increase
-beyond floating-point tolerance. A component whose effective count falls
+The penalized deviance, `global_deviance` plus the smooth penalty, is checked
+after every M-step and is not allowed to increase beyond floating-point
+tolerance; the same quantity decides convergence. Without smooth terms it
+equals the global deviance. With smooth terms, `deviance_history` records the
+unpenalized deviance, which may rise slightly while the fit becomes smoother.
+A component whose effective count falls
 below `MixtureControl.minimum_effective_count` is treated as collapsed rather
 than silently retained.
 

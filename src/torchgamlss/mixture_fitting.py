@@ -131,6 +131,9 @@ def fit_mixture(
         parameters,
         case_weights,
     )
+    # Penalized EM is monotone in the penalized deviance; the unpenalized
+    # deviance may rise while a smooth trades fit for a lower penalty.
+    penalized_deviance = global_deviance + model.smooth_penalty().detach()
     history = [float(global_deviance)]
     m_step_evaluations = []
     converged = False
@@ -184,15 +187,23 @@ def fit_mixture(
             parameters,
             case_weights,
         )
-        allowed_increase = 1e-8 * (1.0 + abs(float(global_deviance)))
-        if float(new_global_deviance - global_deviance) > allowed_increase:
+        new_penalized_deviance = (
+            new_global_deviance + model.smooth_penalty().detach()
+        )
+        allowed_increase = 1e-8 * (1.0 + abs(float(penalized_deviance)))
+        if (
+            float(new_penalized_deviance - penalized_deviance)
+            > allowed_increase
+        ):
             model.load_state_dict(previous_state)
             raise RuntimeError(
-                "global deviance increased during the mixture M-step"
+                "penalized global deviance increased during the mixture "
+                "M-step"
             )
 
-        change = abs(float(global_deviance - new_global_deviance))
+        change = abs(float(penalized_deviance - new_penalized_deviance))
         global_deviance = new_global_deviance
+        penalized_deviance = new_penalized_deviance
         history.append(float(global_deviance))
         m_step_evaluations.append(function_evaluations)
         iterations = iteration

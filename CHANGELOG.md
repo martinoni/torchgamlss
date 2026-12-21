@@ -90,6 +90,12 @@ Development cycle toward the third alpha release.
   densities, CDFs, quantiles, links, derivatives, starting values, and
   randomized boundary-mass residuals.
 
+### Fixed
+
+- Finite-mixture EM checks monotonicity and convergence on the penalized
+  deviance, so valid fits with smooth terms are no longer aborted when the
+  unpenalized deviance rises.
+
 ### Changed
 
 - Full-batch Torch likelihood evaluation now calls the family likelihood
