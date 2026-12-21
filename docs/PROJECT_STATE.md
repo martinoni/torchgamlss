@@ -943,12 +943,23 @@ coordinates while keeping GIS dependencies outside the numerical core.
   the dense design, including negative weights;
 - measured CPU gains and their limits are in
   [`DISCRETIZATION.md`](DISCRETIZATION.md);
-- fitting algorithms do not use the module yet. RS backfitting requests one
-  term at a time, so the additive update must be assembled jointly to benefit.
+- `RSControl(discretize=True)` uses it as described in Phase 12AE.
+
+### Phase 12AE — discretized RS implemented locally
+
+- backfitting runs in coefficient space from one weighted crossproduct per
+  inner iteration, so its cost does not depend on the number of observations;
+- each term is refitted by the existing `_fit_smooth_term()` on a compressed
+  system with the same normal equations and residual norm, which keeps one
+  implementation of ML, GAIC, GCV, and target-EDF selection;
+- iteration counts match the dense path exactly in every tested formula;
+- with the option temporarily forced on, the existing suite outside the LAML
+  and mini-batch modules passed, including the R parity tests;
+- the dense path remains the default.
 
 ### Later slices
 
-1. discretized execution inside RS, CG, and LAML;
+1. discretized CG and LAML;
 2. unconditional inference and smoothing-uncertainty-aware information
    criteria;
 3. basis-dimension, concurvity, rank, and conditioning diagnostics.
@@ -981,7 +992,7 @@ whose internal representation is already available.
 
 ## Resume point
 
-The next technical slice should use `DiscretizedDesign` in a fixed-lambda RS
-update and compare it with the dense RS path. Rebase onto
+The next technical slice should bring discretized crossproducts to the LAML
+inner Newton system and compare it with the dense LAML path. Rebase onto
 `main` only after stacked dependencies merge. Do not merge any existing draft
 PR without explicit user authorization.

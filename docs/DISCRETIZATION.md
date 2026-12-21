@@ -1,11 +1,56 @@
-# Discretized designs
+# Discretized designs and RS fitting
 
 Large additive designs often have far fewer distinct covariate values than
 observations. `DiscretizedDesign` evaluates each marginal basis once per
 distinct value, keeps an observation index, and computes weighted
 crossproducts without forming the observation-level design.
 
-This is a low-level API. RS, CG, LAML, and formula fitting do not use it yet.
+## Discretized RS fitting
+
+```python
+from torchgamlss import RSControl
+
+fit = model.fit_rs_data(data, control=RSControl(discretize=True))
+```
+
+The option is off by default. When enabled, each inner iteration computes
+`X'WX`, `X'Wz`, and `z'Wz` once and then runs the usual backfitting cycle in
+coefficient space. The updates, stopping rules, per-term effective degrees of
+freedom, and `pb()` smoothing selection (ML, GAIC, GCV, and target EDF) are
+the same as in the dense path, so both take the same number of iterations and
+agree to floating-point precision. GAIC and GCV agree within the tolerance of
+their one-dimensional search.
+
+- Linear columns keep one row per observation and are never rounded.
+- `RSControl(discretize=True, max_values=200)` also rounds smooth covariates,
+  which changes the fit slightly. The reported deviance then refers to the
+  rounded covariates, while prediction uses the values you supply.
+- With exact indexing, the gain depends on repeated values. Continuous
+  covariates without `max_values` gain little memory or evaluation time.
+- The linear block uses normal equations and is rejected as rank deficient
+  sooner than in the dense path when its columns are nearly collinear.
+- CG, LAML, L-BFGS, and mixture fitting do not support this option yet.
+
+```bash
+python tools/benchmark_discretized_rs.py
+python tools/benchmark_discretized_rs.py --max-values 200
+```
+
+One run on a two-core CPU with Torch 2.16, for
+`mu ~ w + te(x, z) + pb(v)` and `sigma ~ pb(v)` with 100 distinct values per
+smooth covariate:
+
+| Observations | Dense RS | Discretized RS | Largest parameter difference |
+| ---: | ---: | ---: | ---: |
+| 2,000 | 2.3 s | 1.0 s | `1.2e-14` |
+| 20,000 | 3.0 s | 0.33 s | `3.6e-14` |
+| 100,000 | 17.6 s | 0.68 s | `5.2e-14` |
+
+With continuous covariates rounded to 200 values, 100,000 observations took
+0.73 s instead of 15.4 s. The largest difference was `0.0036` in `mu` and
+`0.0006` in `sigma`, for a residual standard deviation of about 0.5.
+
+## Low-level API
 
 ```python
 from torchgamlss import (

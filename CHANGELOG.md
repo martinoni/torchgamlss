@@ -11,6 +11,8 @@ Development cycle toward the third alpha release.
 
 ### Added
 
+- `RSControl(discretize=True)` for faster RS fits with repeated smooth
+  covariate values, and `max_values` for opt-in rounding.
 - `DiscretizedDesign` structured crossproducts and
   `solve_discretized_penalized_least_squares()` for designs with repeated
   covariate values, with a dense-versus-discretized benchmark.
