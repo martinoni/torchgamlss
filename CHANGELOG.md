@@ -104,8 +104,9 @@ Development cycle toward the third alpha release.
   decrease is below the rounding error of the objective. Such stalls moved
   the criterion to first order and made finite-difference outer Hessians
   depend on the platform.
-- R reference checks report package-version differences as warnings; numeric
-  tolerances still decide parity.
+- R parity CI installs the `gamlss` versions recorded in the fixtures;
+  version differences are reported as warnings and numeric tolerances still
+  decide parity.
 - Finite-mixture EM checks monotonicity and convergence on the penalized
   deviance, so valid fits with smooth terms are no longer aborted when the
   unpenalized deviance rises.
