@@ -1014,6 +1014,73 @@ def test_bcpe_implicit_outer_derivatives_match_finite_difference():
     assert implicit.profile_evaluations < finite_difference.profile_evaluations
 
 
+
+def test_inner_newton_converges_below_objective_rounding():
+    """A tight inner tolerance must be reachable near the optimum.
+
+    There the predicted Newton decrease is smaller than the rounding error
+    of the objective, so an Armijo test alone stalls. A stalled inner fit
+    moves the LAML criterion to first order through its log determinant,
+    which made finite-difference outer Hessians platform dependent.
+    """
+    dtype = torch.float64
+    data = pd.read_csv(REFERENCE_DIR / "bcpe_fit_data.csv")
+    response = torch.tensor(data["y"].to_numpy(), dtype=dtype)
+    x = torch.tensor(data["x"].to_numpy(), dtype=dtype)
+    z = torch.tensor(data["z"].to_numpy(), dtype=dtype)
+    w = torch.tensor(data["w"].to_numpy(), dtype=dtype)
+    mu_design = torch.column_stack(
+        (torch.ones_like(x), x, x.square(), x.pow(3))
+    )
+    sigma_design = torch.column_stack((torch.ones_like(z), z))
+    nu_design = torch.column_stack((torch.ones_like(w), w))
+    tau_design = torch.ones((len(data), 1), dtype=dtype)
+    coefficient_count = (
+        mu_design.shape[1]
+        + sigma_design.shape[1]
+        + nu_design.shape[1]
+        + tau_design.shape[1]
+    )
+    mu_penalty = torch.zeros((coefficient_count, coefficient_count), dtype=dtype)
+    mu_penalty[2:4, 2:4] = torch.eye(2, dtype=dtype)
+    initial_coefficients = torch.tensor(
+        [3.0, 0.7, 0.0, 0.0, -1.5, 0.18, 0.35, 0.2, math.log(1.5)],
+        dtype=dtype,
+    )
+
+    results = {}
+    for method in ("finite_difference",):
+        results[method] = fit_gamlss_laml(
+            BCPE(),
+            response,
+            {
+                "mu": mu_design,
+                "sigma": sigma_design,
+                "nu": nu_design,
+                "tau": tau_design,
+            },
+            (mu_penalty,),
+            (6.0,),
+            weights=torch.tensor(data["weight"].to_numpy(), dtype=dtype),
+            offsets={
+                "mu": torch.tensor(data["mu_offset"].to_numpy(), dtype=dtype),
+                "sigma": torch.tensor(
+                    data["sigma_offset"].to_numpy(), dtype=dtype
+                ),
+                "nu": torch.tensor(data["nu_offset"].to_numpy(), dtype=dtype),
+            },
+            initial_coefficients=initial_coefficients,
+            control=LAMLControl(
+                inner_gradient_tolerance=1e-11,
+                outer_max_iterations=1,
+                outer_derivative_method=method,
+            ),
+        )
+
+    result = results["finite_difference"]
+    assert result.history[-1].inner_gradient_max < 1e-10
+    assert torch.isfinite(result.outer_hessian).all()
+
 def test_pe_implicit_outer_derivatives_match_finite_difference():
     dtype = torch.float64
     data = pd.read_csv(REFERENCE_DIR / "pe_fit_data.csv")

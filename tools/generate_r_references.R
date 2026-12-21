@@ -3908,9 +3908,24 @@ assert_close <- function(
       )
     }
   }
-  if (any(character_columns) &&
-      !identical(actual[character_columns], expected[character_columns])) {
-    stop("Reference package versions differ in ", expected_path)
+  version_columns <- character_columns & grepl("_version$", names(actual))
+  other_columns <- character_columns & !version_columns
+  if (any(other_columns) &&
+      !identical(actual[other_columns], expected[other_columns])) {
+    stop("Reference values differ in ", expected_path)
+  }
+  # Package versions are provenance; the numeric checks above decide parity.
+  for (column in names(actual)[version_columns]) {
+    if (!identical(actual[[column]], expected[[column]])) {
+      warning(
+        "Reference package version differs for ", column, " in ",
+        expected_path, ": generated ",
+        paste(unique(actual[[column]]), collapse = ", "),
+        ", reference ",
+        paste(unique(expected[[column]]), collapse = ", "),
+        call. = FALSE
+      )
+    }
   }
 }
 

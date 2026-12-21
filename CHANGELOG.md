@@ -106,6 +106,12 @@ Development cycle toward the third alpha release.
   orders of magnitude, and the first outer step no longer clamps them to their
   bounds. Affected fits stopped away from the optimum with
   `outer_converged=False`.
+- The inner LAML Newton iteration no longer stalls when its predicted
+  decrease is below the rounding error of the objective. Such stalls moved
+  the criterion to first order and made finite-difference outer Hessians
+  depend on the platform.
+- R reference checks report package-version differences as warnings; numeric
+  tolerances still decide parity.
 - Finite-mixture EM checks monotonicity and convergence on the penalized
   deviance, so valid fits with smooth terms are no longer aborted when the
   unpenalized deviance rises.

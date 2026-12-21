@@ -686,7 +686,29 @@ class _NormalProfileEvaluator:
             scale = 1.0
             current_value = float(value.detach())
             candidate = current.detach()
-            for _ in range(self.control.max_line_search_steps):
+            # Near the optimum the predicted decrease falls below the rounding
+            # error of the objective, so Armijo comparisons become random and
+            # the iteration can stall at a worse point. Judge the full Newton
+            # step by the gradient instead.
+            rounding = 64.0 * torch.finfo(hessian.dtype).eps * (
+                1.0 + abs(current_value)
+            )
+            if -directional_derivative <= rounding:
+                trial = (current.detach() + step).requires_grad_(True)
+                try:
+                    trial_value = objective(trial)
+                except (ValueError, _NonFiniteLikelihoodError):
+                    trial_value = None
+                if trial_value is not None and bool(
+                    torch.isfinite(trial_value).detach()
+                ):
+                    trial_gradient = torch.autograd.grad(trial_value, trial)[0]
+                    if float(trial_gradient.detach().abs().max()) < gradient_max:
+                        candidate = trial.detach()
+                        accepted = True
+            for _ in range(
+                0 if accepted else self.control.max_line_search_steps
+            ):
                 trial = current.detach() + scale * step
                 try:
                     trial_value = objective(trial)
