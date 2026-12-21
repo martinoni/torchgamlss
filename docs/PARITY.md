@@ -722,6 +722,15 @@ CPU/CUDA execution.
 
 ## Reproducing the fixtures
 
+`tools/install_r_dependencies.R` installs the `gamlss` package versions that
+generated the committed fixtures. To move to newer releases, change the pinned
+versions, regenerate every fixture, and review the numeric diff before
+committing. A package update can change results for reasons unrelated to
+TorchGAMLSS: `gamlss.dist` 6.1-11 assigns `dZINBI()` values to the wrong
+observations when zeros and positive counts are mixed, which turns the ZINBI
+fit fixture into the fit of a different likelihood. The checks report a
+package-version difference as a warning; the numeric tolerances decide parity.
+
 From the repository root:
 
 ```powershell
