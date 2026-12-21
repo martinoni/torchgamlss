@@ -11,6 +11,9 @@ Development cycle toward the third alpha release.
 
 ### Added
 
+- `DiscretizedDesign` structured crossproducts and
+  `solve_discretized_penalized_least_squares()` for designs with repeated
+  covariate values, with a dense-versus-discretized benchmark.
 - `GaussianProcessSmooth` and formula `gp()` continuous spatial smooths with
   the five `mgcv` `bs="gp"` correlation functions, optional stationarity,
   LAML selection, bootstrap, and `mgcv` parity fixtures.

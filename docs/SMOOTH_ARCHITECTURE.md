@@ -179,6 +179,10 @@ The large-data route is not synonymous with stochastic Adam. It will:
   design matrices;
 - benchmark dense CPU, dense CUDA, and discretized CPU/CUDA paths.
 
+The low-level design, crossproducts, and solver are implemented in
+[`DISCRETIZATION.md`](DISCRETIZATION.md) with a CPU benchmark. Fitting
+integration and CUDA measurements remain open.
+
 GPU execution is selected by measured workload. For modest basis dimensions,
 dense factorizations can remain latency- or memory-bandwidth-bound and may be
 faster on CPU.

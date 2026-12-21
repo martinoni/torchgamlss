@@ -216,7 +216,10 @@ next-session handoff are recorded in [`PROJECT_STATE.md`](PROJECT_STATE.md).
 - [x] Continuous spatial `gp()` smooths with the five `mgcv` correlation
   functions, fixed-lambda smoother/prediction parity, REML/LAML parity, and
   bootstrap (CUDA test written, not yet executed)
-- [ ] Discretized marginal bases and structured crossproducts for large data
+- [x] Low-level discretized marginal bases, structured crossproducts, and a
+  penalized solver, exact against the dense design on CPU
+- [ ] Discretized execution inside RS, CG, and LAML fitting, with CUDA
+  benchmarks
 - [ ] Unconditional covariance including log-smoothing-parameter uncertainty
 - [ ] Basis-dimension, concurvity, rank, and conditioning diagnostics
 - [ ] Cross-validation and rolling-origin model validation

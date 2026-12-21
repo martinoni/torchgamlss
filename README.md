@@ -107,6 +107,9 @@ The current implementation contains:
   centering, LAML/bootstrap selection, and CPU/CUDA execution;
 - a dense low-level solver for multiple fixed positive-semidefinite smooth
   penalties and null-space-reparameterized linear constraints on CPU or CUDA;
+- low-level discretized designs with structured weighted crossproducts for
+  data with repeated or rounded covariate values, not yet used by the fitting
+  algorithms;
 - full tensor-product smooths and highest-order ANOVA tensor interactions,
   with one penalty per marginal direction, explicit identifiability
   constraints, and `mgcv` algebraic parity;

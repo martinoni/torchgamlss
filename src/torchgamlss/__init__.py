@@ -13,6 +13,12 @@ from torchgamlss.diagnostics import (
     compare_models,
     worm_plot,
 )
+from torchgamlss.discretization import (
+    DiscretizedCovariate,
+    DiscretizedDesign,
+    DiscretizedTerm,
+    solve_discretized_penalized_least_squares,
+)
 from torchgamlss.families import (
     BCCG,
     BCPE,
@@ -156,6 +162,9 @@ __all__ = [
     "CensoredResponse",
     "Censoring",
     "CyclicPSpline",
+    "DiscretizedCovariate",
+    "DiscretizedDesign",
+    "DiscretizedTerm",
     "Family",
     "FiniteMixture",
     "FitResult",
@@ -236,6 +245,7 @@ __all__ = [
     "fit_gamlss_laml",
     "fit_normal_laml",
     "row_tensor_product",
+    "solve_discretized_penalized_least_squares",
     "solve_penalized_least_squares",
     "tensor_product_penalties",
     "fit_mixture",
