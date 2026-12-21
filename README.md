@@ -9,8 +9,8 @@ Models for Location, Scale and Shape (GAMLSS).
 
 The project aims to combine numerical compatibility with the R packages
 [`gamlss`](https://github.com/gamlss-dev/gamlss), `gamlss.dist`,
-`gamlss.tr`, and `gamlss.cens` with PyTorch automatic differentiation,
-composable predictors, and optional GPU execution.
+`gamlss.tr`, `gamlss.cens`, `gamlss.mx`, and `gamlss.inf` with PyTorch
+automatic differentiation, composable predictors, and optional GPU execution.
 
 > [!WARNING]
 > TorchGAMLSS is alpha software. The latest GitHub pre-release is 0.1.0a2;
@@ -54,6 +54,9 @@ The current implementation contains:
   (`PE`), four-parameter Box-Cox t (`BCT`), and Box-Cox power-exponential
   (`BCPE`), Weibull (`WEI`), log-normal (`LOGNO`), inverse-Gaussian (`IG`),
   and generalized gamma (`GG`) families;
+- generic zero/one point-mass composition plus `ZIP`, `ZINBI`, `BEZI`,
+  `BEOI`, `BEINF`, `BEINF0`, and `BEINF1`, with boundary-aware quantiles and
+  randomized residuals verified against `gamlss.dist` and `gamlss.inf`;
 - scalar- or observation-bound continuous and discrete family truncation
   through `TruncatedFamily`, with `gamlss.tr` parity and on-device gradients
   verified across all ten pre-survival base families;
@@ -61,6 +64,10 @@ The current implementation contains:
   `CensoredResponse` and `CensoredFamily`, with `survival::Surv` status
   compatibility and `gamlss.cens` parity for Weibull, log-normal,
   inverse-Gaussian, and generalized-gamma models;
+- differentiable finite mixtures through `FiniteMixture`/`MX`, including
+  reference-category mixing predictors, shared or component-specific
+  parameters, generalized EM fitting, posterior diagnostics, `gamlss.mx`
+  parity, and CUDA likelihood gradients;
 - a differentiable negative log-likelihood;
 - full-batch joint fitting with Torch L-BFGS;
 - bounded-intermediate mini-batch fitting with Adam, deterministic chunked
@@ -82,6 +89,37 @@ The current implementation contains:
   linear and additive predictors;
 - fixed-lambda P-splines, penalized weighted least squares, additive
   backfitting, and effective degrees of freedom;
+- cyclic P-splines compatible with `gamlss::pbc()`, including periodic
+  out-of-range prediction, and double-penalty shrinkage P-splines compatible
+  with the activated `gamlss::pbz()` path;
+- low-rank isotropic thin-plate regression splines through `tp()`, with
+  `mgcv`-equivalent spectral truncation, absorbed centering, prediction,
+  whole-model LAML selection, bootstrap, and CPU/CUDA execution;
+- one- and two-dimensional adaptive P-splines through `ad()`, with local
+  roughness fields represented by multiple jointly selected directional and
+  mixed-derivative penalties and invariant fixed-smoother parity with `mgcv`;
+- full- and low-rank areal Markov random-field smooths through `mrf()`, using
+  integer edges, named categorical adjacency, polygon-derived neighbors, or
+  supplied PSD graph penalties, the `mgcv` natural parameterization, absorbed
+  centering, LAML/bootstrap selection, and CPU/CUDA execution;
+- a dense low-level solver for multiple fixed positive-semidefinite smooth
+  penalties and null-space-reparameterized linear constraints on CPU or CUDA;
+- full tensor-product smooths and highest-order ANOVA tensor interactions,
+  with one penalty per marginal direction, explicit identifiability
+  constraints, and `mgcv` algebraic parity;
+- dense whole-model LAML for additive Normal location-scale, Poisson log-mean,
+  NBI mean/dispersion, Gamma mean/CV, Beta mean/dispersion, Student-t
+  location/scale/shape, BCCG location/scale/shape, BCT
+  location/scale/skewness/tail-shape, and BCPE
+  location/scale/skewness/kurtosis, PE location/scale/shape, and GG
+  positive-location/scale/shape, uncensored IG mean/dispersion, uncensored
+  LOGNO mean-log/scale, and uncensored WEI scale/shape models, including
+  formula `fit_laml_data()`, automatic scalar, tensor, thin-plate, and adaptive
+  lambdas,
+  null-space constraints, outer diagnostics, implicit outer gradients and Hessians,
+  CPU/CUDA execution, direct `mgcv` REML parity where an overlapping family
+  exists, and
+  fixed-lambda `gamlss` parity otherwise;
 - automatic P-spline smoothing-parameter selection with the `pb()` ML update;
 - target-EDF P-splines compatible with `pb(x, df=...)`;
 - local GAIC and GCV P-spline smoothing-parameter selection compatible with
@@ -95,15 +133,18 @@ The current implementation contains:
   simulation-based simultaneous confidence bands for fitted P-spline
   contributions, conditional on their smoothing parameters;
 - analytic fixed-lambda joint covariance across linear coefficients, spline
-  coefficients, smooth terms, and distribution parameters;
+  coefficients, smooth terms, and distribution parameters, including
+  multiply penalized tensor surfaces;
 - fixed-design parametric bootstrap intervals, cross-smooth covariance, and
-  joint bands that refit RS or CG and repeat smoothing-parameter selection;
+  joint bands that refit RS, CG, or supported whole-model LAML models, repeat
+  available smoothing-parameter selection, and retain one lambda column per
+  tensor penalty;
 - aligned bootstrap inference for smooth contrasts, differences, derivatives,
   extrema, and linearly interpolated crossings;
 - fixed-design bootstrap intervals and joint bands for response-scale centile
   curves, including repeated smoothing selection;
 - global deviance, AIC, AICc, GAIC, SBC/BIC, and model-comparison weights;
-- continuous and randomized discrete normal quantile residuals;
+- continuous and randomized discrete/point-mass normal quantile residuals;
 - four-panel quantile-residual diagnostics through `plot()` and `plot_data()`,
   including the time-series ACF/PACF variant;
 - global and covariate-conditioned worm plots through `wp()`, `wp_data()`,
@@ -111,7 +152,8 @@ The current implementation contains:
 - moment and centile bucket plots through `bp()`, `bp_data()`, and
   `bucket_plot()`, with weighted statistics and nonparametric bootstrap;
 - Wilkinson formulas for tabular fitting and prediction, including categorical
-  variables, `offset()`, and `pb()`;
+  variables, `offset()`, `pb()`, and fixed or LAML-selected `te()`/`ti()`
+  tensor products;
 - independent design matrices for each distribution parameter;
 - R-generated parity fixtures for all supported families' densities or masses,
   links, derivatives, starting values, and fitted models;
@@ -188,7 +230,22 @@ print(model.predict_data(data)["mu"])
 Every distribution parameter can have its own formula, smooth terms, offsets,
 or neural contribution. See
 [`docs/R_TO_PYTHON.md`](docs/R_TO_PYTHON.md) for a complete mapping from an R
-workflow.
+workflow. Formula `te()` and `ti()` terms can be fitted with fixed lambdas
+through RS, CG, L-BFGS, or mini-batch Adam, or with jointly selected marginal
+lambdas through `fit_laml_data()` for Normal location-scale, Poisson log-mean,
+NBI mean/dispersion, Gamma mean/CV, Beta mean/dispersion, Student-t
+location/scale/shape, BCCG location/scale/shape, BCT
+location/scale/skewness/tail-shape, and BCPE
+location/scale/skewness/kurtosis, PE location/scale/shape, and GG
+positive-location/scale/shape, uncensored IG mean/dispersion, uncensored LOGNO
+mean-log/scale, and uncensored WEI scale/shape models. Their parametric
+bootstrap stores one value per
+marginal lambda while
+preserving the scalar `pb()` API; `algorithm="laml"`
+repeats automatic joint tensor selection in every successful bootstrap
+replicate. The generic tensor-product API, examples, and current limitations
+are documented in
+[`docs/TENSOR_SMOOTHS.md`](docs/TENSOR_SMOOTHS.md).
 
 ## Development
 
@@ -208,6 +265,14 @@ Rscript tools/generate_truncated_references.R
 Rscript tools/generate_truncated_references.R --check
 Rscript tools/generate_censored_references.R
 Rscript tools/generate_censored_references.R --check
+Rscript tools/generate_mgcv_tensor_reference.R
+Rscript tools/generate_mgcv_tensor_reference.R --check
+Rscript tools/generate_mgcv_laml_reference.R
+Rscript tools/generate_mgcv_laml_reference.R --check
+Rscript tools/generate_mixture_references.R
+Rscript tools/generate_mixture_references.R --check
+Rscript tools/generate_inflated_references.R
+Rscript tools/generate_inflated_references.R --check
 ```
 
 The complete weighted Normal location-scale example can be run in both
@@ -265,16 +330,20 @@ for the censoring design and no-R validation mode.
 
 See [`docs/PARITY.md`](docs/PARITY.md) for the numerical compatibility
 conventions and provenance. See [`docs/SMOOTHS.md`](docs/SMOOTHS.md) for the
-P-spline API and [`docs/GAMMA.md`](docs/GAMMA.md) for the Gamma
+P-spline API, [`docs/LAML.md`](docs/LAML.md) for whole-model smoothing
+selection, and [`docs/GAMMA.md`](docs/GAMMA.md) for the Gamma
 parameterization. Poisson, NBI, and Beta are described in
 [`docs/FAMILIES.md`](docs/FAMILIES.md), BCCG in
 [`docs/BCCG.md`](docs/BCCG.md), BCT in [`docs/BCT.md`](docs/BCT.md), and BCPE
-in [`docs/BCPE.md`](docs/BCPE.md). The Student-t location-scale family is
+in [`docs/BCPE.md`](docs/BCPE.md). Inflated and adjusted distributions are in
+[`docs/INFLATED.md`](docs/INFLATED.md). The Student-t location-scale family is
 documented in [`docs/TF.md`](docs/TF.md), and the power-exponential
 location-scale-shape family in [`docs/PE.md`](docs/PE.md). Classical starting
 values are documented in
 [`docs/INITIALIZATION.md`](docs/INITIALIZATION.md). Classical fitting is
 described in [`docs/RS.md`](docs/RS.md) and [`docs/CG.md`](docs/CG.md). The
+finite-mixture family and generalized EM fitter are documented in
+[`docs/MIXTURES.md`](docs/MIXTURES.md). The
 R-to-Python workflow mapping is in
 [`docs/R_TO_PYTHON.md`](docs/R_TO_PYTHON.md). The prediction interface is
 documented in

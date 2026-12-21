@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -12,6 +13,7 @@ from torch import Tensor, nn
 from torch.distributions import Distribution
 from torch.utils.data import DataLoader
 
+from torchgamlss.bootstrap import BootstrapAlgorithm, BootstrapControl
 from torchgamlss.diagnostics import (
     BucketPlotResult,
     ModelDiagnostics,
@@ -23,7 +25,7 @@ from torchgamlss.diagnostics import (
     quantile_residuals,
     worm_plot_diagnostics,
 )
-from torchgamlss.families import Family
+from torchgamlss.families import Family, FiniteMixture, MixtureDiagnostics
 from torchgamlss.fitting import (
     CGControl,
     CGFitResult,
@@ -32,7 +34,12 @@ from torchgamlss.fitting import (
     fit_cg,
     fit_rs,
 )
-from torchgamlss.formula import FormulaData, FormulaEncoder
+from torchgamlss.formula import (
+    FormulaData,
+    FormulaEncoder,
+    SmoothFormulaSpec,
+    TensorFormulaSpec,
+)
 from torchgamlss.inference import (
     InferenceResult,
     SmoothBootstrapResult,
@@ -44,6 +51,17 @@ from torchgamlss.inference import (
     smooth_term_bootstrap,
     smooth_term_inference,
 )
+from torchgamlss.laml import (
+    GAMLSSLAMLResult,
+    LAMLControl,
+    NormalLAMLResult,
+    fit_gamlss_model_laml,
+)
+from torchgamlss.mixture_fitting import (
+    MixtureControl,
+    MixtureFitResult,
+)
+from torchgamlss.mixture_fitting import fit_mixture as run_mixture_fit
 from torchgamlss.optimization import (
     MiniBatchControl,
     MiniBatchFitResult,
@@ -61,7 +79,18 @@ from torchgamlss.quantiles import (
 from torchgamlss.quantiles import (
     quantile_bootstrap as run_quantile_bootstrap,
 )
-from torchgamlss.smooths import PSpline, SmoothTerm
+from torchgamlss.smooths import (
+    AdaptivePSpline,
+    AdaptiveTensorPSpline,
+    CyclicPSpline,
+    MarkovRandomField,
+    PSpline,
+    ShrinkagePSpline,
+    SmoothTerm,
+    TensorInteractionSmooth,
+    TensorProductSmooth,
+    ThinPlateSpline,
+)
 from torchgamlss.survival import SurvivalPrediction, survival_prediction
 
 
@@ -97,6 +126,127 @@ class TermContributions:
         if self.shared is not None:
             total = total + self.shared
         return total + self.offset
+
+
+def _scalar_smooth_from_formula(
+    spec: SmoothFormulaSpec,
+    covariate: Tensor,
+) -> SmoothTerm:
+    term_type = {
+        "ad": AdaptivePSpline,
+        "mrf": MarkovRandomField,
+        "pb": PSpline,
+        "pbc": CyclicPSpline,
+        "pbz": ShrinkagePSpline,
+    }.get(spec.kind)
+    if term_type is None:
+        raise RuntimeError(f"unsupported scalar smooth kind: {spec.kind!r}")
+    return term_type.from_data(covariate, **dict(spec.options))
+
+
+def _tensor_smooth_from_formula(
+    spec: TensorFormulaSpec,
+    covariates: Tensor,
+) -> SmoothTerm:
+    if spec.kind == "tp":
+        return ThinPlateSpline.from_data(covariates, **dict(spec.options))
+    if spec.kind == "ad":
+        return AdaptiveTensorPSpline.from_data(
+            covariates,
+            **dict(spec.options),
+        )
+    if spec.kind not in {"te", "ti"}:
+        raise RuntimeError(f"unsupported multivariate smooth kind: {spec.kind!r}")
+    function_name = spec.kind
+    marginal_count = len(spec.covariates)
+    options = dict(spec.options)
+    raw_smoothing_parameters = tuple(options.pop("smoothing_parameters"))
+    estimate_smoothing = options.pop("estimate_smoothing", False)
+    smoothing_parameters: list[float] = []
+    for index, value in enumerate(raw_smoothing_parameters):
+        if isinstance(value, bool):
+            raise ValueError(
+                f"{function_name}() smoothing parameter {index} must be numeric"
+            )
+        try:
+            numeric_value = float(value)
+        except (TypeError, ValueError) as error:
+            raise ValueError(
+                f"{function_name}() smoothing parameter {index} must be numeric"
+            ) from error
+        if not math.isfinite(numeric_value) or numeric_value < 0:
+            raise ValueError(
+                f"{function_name}() smoothing parameter {index} must be "
+                "finite and non-negative"
+            )
+        smoothing_parameters.append(numeric_value)
+
+    marginal_options: dict[str, tuple[int, ...]] = {}
+    for name, default in (
+        ("intervals", 10),
+        ("degree", 3),
+        ("penalty_order", 2),
+    ):
+        raw_value = options.pop(name, default)
+        marginal_options[name] = tuple(
+            _formula_marginal_option(
+                raw_value,
+                name=name,
+                index=index,
+                marginal_count=marginal_count,
+                function_name=function_name,
+            )
+            for index in range(marginal_count)
+        )
+    center = options.pop("center", True)
+    assert not options
+    marginals = tuple(
+        PSpline(
+            float(covariates[:, index].min()),
+            float(covariates[:, index].max()),
+            smoothing_parameters[index],
+            intervals=marginal_options["intervals"][index],
+            degree=marginal_options["degree"][index],
+            penalty_order=marginal_options["penalty_order"][index],
+            dtype=covariates.dtype,
+            device=covariates.device,
+        )
+        for index in range(marginal_count)
+    )
+    if spec.interaction:
+        return TensorInteractionSmooth(
+            marginals,
+            covariates,
+            smoothing_parameters=smoothing_parameters,
+            estimate_smoothing=estimate_smoothing,
+        )
+    return TensorProductSmooth(
+        marginals,
+        smoothing_parameters=smoothing_parameters,
+        estimate_smoothing=estimate_smoothing,
+        center=center,
+        training_covariates=covariates if center else None,
+    )
+
+
+def _formula_marginal_option(
+    value: Any,
+    *,
+    name: str,
+    index: int,
+    marginal_count: int,
+    function_name: str,
+) -> int:
+    if isinstance(value, (list, tuple)):
+        if len(value) != marginal_count:
+            raise ValueError(
+                f"{function_name}() {name} must be scalar or contain one "
+                "value per marginal covariate"
+            )
+        value = value[index]
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{function_name}() {name} values must be integers")
+    return value
 
 
 class GAMLSS(nn.Module):
@@ -257,16 +407,25 @@ class GAMLSS(nn.Module):
             device=device,
             include_response=True,
         )
-        smooth_terms = {
-            parameter: {
-                spec.name: PSpline.from_data(
+        smooth_terms: dict[str, dict[str, SmoothTerm]] = {}
+        for parameter in family.parameter_names:
+            parameter_terms: dict[str, SmoothTerm] = {
+                spec.name: _scalar_smooth_from_formula(
+                    spec,
                     prepared.smooth_covariates[parameter][spec.name],
-                    **dict(spec.options),
                 )
                 for spec in encoder.smooth_specs[parameter]
             }
-            for parameter in family.parameter_names
-        }
+            parameter_terms.update(
+                {
+                    spec.name: _tensor_smooth_from_formula(
+                        spec,
+                        prepared.smooth_covariates[parameter][spec.name],
+                    )
+                    for spec in encoder.tensor_specs[parameter]
+                }
+            )
+            smooth_terms[parameter] = parameter_terms
         model = cls(
             family,
             {
@@ -354,6 +513,28 @@ class GAMLSS(nn.Module):
             control=control,
         )
 
+    def fit_laml_data(
+        self,
+        data: Any,
+        *,
+        weights: Any = None,
+        control: LAMLControl | None = None,
+        warm_start: bool = False,
+    ) -> NormalLAMLResult | GAMLSSLAMLResult:
+        """Fit a supported formula model with whole-model LAML selection."""
+        prepared = self.prepare_formula_data(data, include_response=True)
+        assert prepared.response is not None
+        case_weights = self._formula_tensor(data, weights, context="weights")
+        return self.fit_laml(
+            prepared.response,
+            prepared.design_matrices,
+            weights=case_weights,
+            offsets=prepared.offsets,
+            smooth_covariates=prepared.smooth_covariates,
+            control=control,
+            warm_start=warm_start,
+        )
+
     def fit_data(
         self,
         data: Any,
@@ -382,6 +563,32 @@ class GAMLSS(nn.Module):
             max_iter=max_iter,
             tolerance_grad=tolerance_grad,
             tolerance_change=tolerance_change,
+        )
+
+    def fit_mixture_data(
+        self,
+        data: Any,
+        *,
+        weights: Any = None,
+        initial_parameters: Mapping[str, Any] | None = None,
+        control: MixtureControl | None = None,
+    ) -> MixtureFitResult:
+        """Fit a finite-mixture formula model with generalized EM."""
+        prepared = self.prepare_formula_data(data, include_response=True)
+        assert prepared.response is not None
+        case_weights = self._formula_tensor(data, weights, context="weights")
+        parameter_starts = self._formula_initial_parameters(
+            data,
+            initial_parameters,
+        )
+        return self.fit_mixture(
+            prepared.response,
+            prepared.design_matrices,
+            weights=case_weights,
+            offsets=prepared.offsets,
+            smooth_covariates=prepared.smooth_covariates,
+            initial_parameters=parameter_starts,
+            control=control,
         )
 
     def fit_minibatch_data(
@@ -538,8 +745,8 @@ class GAMLSS(nn.Module):
         new_data: Any = None,
         replicates: int = 999,
         max_attempts: int | None = None,
-        algorithm: Literal["rs", "cg"] = "rs",
-        control: RSControl | CGControl | None = None,
+        algorithm: BootstrapAlgorithm = "rs",
+        control: BootstrapControl | None = None,
         confidence_level: float = 0.95,
         generator: torch.Generator | None = None,
     ) -> QuantileBootstrapResult:
@@ -577,8 +784,8 @@ class GAMLSS(nn.Module):
         new_data: Any = None,
         replicates: int = 999,
         max_attempts: int | None = None,
-        algorithm: Literal["rs", "cg"] = "rs",
-        control: RSControl | CGControl | None = None,
+        algorithm: BootstrapAlgorithm = "rs",
+        control: BootstrapControl | None = None,
         confidence_level: float = 0.95,
         generator: torch.Generator | None = None,
     ) -> QuantileBootstrapResult:
@@ -686,8 +893,8 @@ class GAMLSS(nn.Module):
         new_data: Any = None,
         replicates: int = 999,
         max_attempts: int | None = None,
-        algorithm: Literal["rs", "cg"] = "rs",
-        control: RSControl | CGControl | None = None,
+        algorithm: BootstrapAlgorithm = "rs",
+        control: BootstrapControl | None = None,
         confidence_level: float = 0.95,
         generator: torch.Generator | None = None,
     ) -> dict[str, dict[str, SmoothBootstrapResult]]:
@@ -723,8 +930,8 @@ class GAMLSS(nn.Module):
         new_data: Any = None,
         replicates: int = 999,
         max_attempts: int | None = None,
-        algorithm: Literal["rs", "cg"] = "rs",
-        control: RSControl | CGControl | None = None,
+        algorithm: BootstrapAlgorithm = "rs",
+        control: BootstrapControl | None = None,
         confidence_level: float = 0.95,
         generator: torch.Generator | None = None,
     ) -> SmoothJointBootstrapResult:
@@ -1279,6 +1486,53 @@ class GAMLSS(nn.Module):
             shared_input=shared_input,
         )
 
+    def posterior_probabilities(
+        self,
+        response: Tensor,
+        design_matrices: Mapping[str, Tensor],
+        *,
+        offsets: Mapping[str, Tensor] | None = None,
+        smooth_covariates: Mapping[str, Mapping[str, Tensor]] | None = None,
+        neural_inputs: Mapping[str, Tensor] | None = None,
+        shared_input: Tensor | None = None,
+    ) -> Tensor:
+        """Return fitted posterior probabilities for a finite mixture."""
+        family = self._require_finite_mixture()
+        parameters = self.predict(
+            design_matrices,
+            offsets,
+            smooth_covariates=smooth_covariates,
+            neural_inputs=neural_inputs,
+            shared_input=shared_input,
+            type="response",
+        )
+        assert isinstance(parameters, dict)
+        return family.posterior_probabilities(response, parameters)
+
+    def component_diagnostics(
+        self,
+        response: Tensor,
+        design_matrices: Mapping[str, Tensor],
+        *,
+        weights: Tensor | None = None,
+        offsets: Mapping[str, Tensor] | None = None,
+        smooth_covariates: Mapping[str, Mapping[str, Tensor]] | None = None,
+        neural_inputs: Mapping[str, Tensor] | None = None,
+        shared_input: Tensor | None = None,
+    ) -> MixtureDiagnostics:
+        """Return posterior separation summaries for a finite mixture."""
+        family = self._require_finite_mixture()
+        parameters = self.predict(
+            design_matrices,
+            offsets,
+            smooth_covariates=smooth_covariates,
+            neural_inputs=neural_inputs,
+            shared_input=shared_input,
+            type="response",
+        )
+        assert isinstance(parameters, dict)
+        return family.diagnostics(response, parameters, weights=weights)
+
     def distribution(
         self,
         design_matrices: Mapping[str, Tensor],
@@ -1464,6 +1718,29 @@ class GAMLSS(nn.Module):
             generator=generator,
         )
 
+    def fit_mixture(
+        self,
+        response: Tensor,
+        design_matrices: Mapping[str, Tensor],
+        *,
+        weights: Tensor | None = None,
+        offsets: Mapping[str, Tensor] | None = None,
+        smooth_covariates: Mapping[str, Mapping[str, Tensor]] | None = None,
+        initial_parameters: Mapping[str, Any] | None = None,
+        control: MixtureControl | None = None,
+    ) -> MixtureFitResult:
+        """Fit a finite mixture with generalized EM and Torch M-steps."""
+        return run_mixture_fit(
+            self,
+            response,
+            design_matrices,
+            weights=weights,
+            offsets=offsets,
+            smooth_covariates=smooth_covariates,
+            initial_parameters=initial_parameters,
+            control=control,
+        )
+
     def fit_minibatch_loader(
         self,
         loader: DataLoader[Any],
@@ -1535,6 +1812,30 @@ class GAMLSS(nn.Module):
             smooth_covariates=smooth_covariates,
             initial_parameters=initial_parameters,
             control=control,
+        )
+
+    def fit_laml(
+        self,
+        response: Tensor,
+        design_matrices: Mapping[str, Tensor],
+        *,
+        smooth_covariates: Mapping[str, Mapping[str, Tensor]],
+        weights: Tensor | None = None,
+        offsets: Mapping[str, Tensor] | None = None,
+        control: LAMLControl | None = None,
+        warm_start: bool = False,
+    ) -> NormalLAMLResult | GAMLSSLAMLResult:
+        """Fit a supported complete additive model by nested LAML."""
+        self._require_no_neural_predictors("fit_laml()")
+        return fit_gamlss_model_laml(
+            self,
+            response,
+            design_matrices,
+            weights=weights,
+            offsets=offsets,
+            smooth_covariates=smooth_covariates,
+            control=control,
+            warm_start=warm_start,
         )
 
     def inference(
@@ -1628,13 +1929,13 @@ class GAMLSS(nn.Module):
         ) = None,
         replicates: int = 999,
         max_attempts: int | None = None,
-        algorithm: Literal["rs", "cg"] = "rs",
-        control: RSControl | CGControl | None = None,
+        algorithm: BootstrapAlgorithm = "rs",
+        control: BootstrapControl | None = None,
         confidence_level: float = 0.95,
         generator: torch.Generator | None = None,
     ) -> dict[str, dict[str, SmoothBootstrapResult]]:
-        """Bootstrap smooth curves while repeating classical fitting."""
-        self._require_no_neural_predictors("classical smooth bootstrap")
+        """Bootstrap smooth curves while repeating the selected estimator."""
+        self._require_no_neural_predictors("parametric smooth bootstrap")
         return smooth_term_bootstrap(
             self,
             response,
@@ -1664,8 +1965,8 @@ class GAMLSS(nn.Module):
         ) = None,
         replicates: int = 999,
         max_attempts: int | None = None,
-        algorithm: Literal["rs", "cg"] = "rs",
-        control: RSControl | CGControl | None = None,
+        algorithm: BootstrapAlgorithm = "rs",
+        control: BootstrapControl | None = None,
         confidence_level: float = 0.95,
         generator: torch.Generator | None = None,
     ) -> SmoothJointBootstrapResult:
@@ -1702,13 +2003,13 @@ class GAMLSS(nn.Module):
         ) = None,
         replicates: int = 999,
         max_attempts: int | None = None,
-        algorithm: Literal["rs", "cg"] = "rs",
-        control: RSControl | CGControl | None = None,
+        algorithm: BootstrapAlgorithm = "rs",
+        control: BootstrapControl | None = None,
         confidence_level: float = 0.95,
         generator: torch.Generator | None = None,
     ) -> QuantileBootstrapResult:
         """Bootstrap conditional response quantiles with complete refits."""
-        self._require_no_neural_predictors("classical quantile bootstrap")
+        self._require_no_neural_predictors("parametric quantile bootstrap")
         return run_quantile_bootstrap(
             self,
             response,
@@ -1967,10 +2268,10 @@ class GAMLSS(nn.Module):
                 f"extra={sorted(supplied_terms - expected_terms)}"
             )
         for term_name, covariate in supplied.items():
-            if covariate.shape != predictor.shape:
+            if covariate.ndim < 1 or covariate.shape[0] != predictor.numel():
                 raise ValueError(
                     f"smooth covariate {term_name!r} for {parameter!r} "
-                    "must have one value per predictor"
+                    "must have one row per predictor"
                 )
         return supplied
 
@@ -2109,6 +2410,13 @@ class GAMLSS(nn.Module):
                 "This operation requires a model constructed with from_formula()"
             )
         return self._formula_encoder
+
+    def _require_finite_mixture(self) -> FiniteMixture:
+        if not isinstance(self.family, FiniteMixture):
+            raise ValueError(
+                "this operation requires a FiniteMixture family"
+            )
+        return self.family
 
     def _formula_tensor(
         self,
