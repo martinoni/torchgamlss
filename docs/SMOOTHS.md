@@ -1,8 +1,8 @@
 # Smooth terms
 
 TorchGAMLSS provides `PSpline`, `CyclicPSpline`, `ShrinkagePSpline`,
-`AdaptivePSpline`, `AdaptiveTensorPSpline`, `MarkovRandomField`, and
-`ThinPlateSpline`. The GAMLSS-compatible terms follow the core constructions
+`AdaptivePSpline`, `AdaptiveTensorPSpline`, `MarkovRandomField`,
+`ThinPlateSpline`, and `GaussianProcessSmooth`. The GAMLSS-compatible terms follow the core constructions
 of `gamlss::pb()`, `gamlss::pbc()`, and `gamlss::pbz()`; the thin-plate,
 adaptive, and graph terms follow the corresponding constructions in `mgcv`.
 The ordinary P-spline uses an equally spaced cubic B-spline basis by default
@@ -369,6 +369,46 @@ smoothing operator and out-of-sample predictions with
 Agreement is at floating-point precision even though eigenvector signs and
 rotations need not match column by column. Automatic LAML selection,
 ten-replicate bootstrap reselection, and CUDA execution are tested separately.
+
+## Gaussian-process smooths
+
+`GaussianProcessSmooth` implements the low-rank continuous spatial smooth of
+`mgcv` `bs="gp"`. A correlation function of distance defines both the basis
+and its penalty; the leading eigenvectors of the knot correlation matrix give
+the low-rank basis. An unpenalized linear trend is included unless
+`stationary=True`.
+
+```python
+model = GAMLSS.from_formula(
+    Normal(),
+    {
+        "mu": "y ~ gp(lon, lat, k=30, correlation='matern52', range=0.5)",
+        "sigma": "~ 1",
+    },
+    data,
+)
+fit = model.fit_laml_data(data)
+```
+
+| `correlation` | `mgcv` code | function of `d = distance / range` |
+| --- | --- | --- |
+| `spherical` | 1 | `1 - 1.5 d + 0.5 d^3` for `d <= 1`, else 0 |
+| `power_exponential` | 2 | `exp(-d^power)`, `0 < power <= 2` |
+| `matern32` (default) | 3 | `(1 + d) exp(-d)` |
+| `matern52` | 4 | `(1 + d + d^2/3) exp(-d)` |
+| `matern72` | 5 | `(1 + d + 2d^2/5 + d^3/15) exp(-d)` |
+
+The `mgcv` definition can be passed directly as `m=(code, range, power)`; a
+negative code requests the stationary form. Without `range`, the largest
+distance between knots is used. The range is fixed during fitting: LAML
+selects only the smoothing parameter, so compare fits over a few ranges when
+it matters.
+
+Distance is isotropic Euclidean. Project longitude and latitude to a common
+length unit before fitting when the area is large. Fixed-lambda terms work
+through RS, CG, L-BFGS, mini-batch, and mixture fitting. As with `tp()`, more
+than 500 unique locations are thinned deterministically by default, whereas
+`mgcv` samples randomly above 2000.
 
 ## Adaptive P-splines
 

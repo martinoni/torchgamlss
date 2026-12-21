@@ -213,7 +213,9 @@ next-session handoff are recorded in [`PROJECT_STATE.md`](PROJECT_STATE.md).
 - [x] Polygon-derived MRF adjacency with exact `mgcv::pol2nb` shared-vertex
   semantics, multiple components, full-/low-rank parity, LAML/bootstrap, and
   CUDA
-- [ ] Continuous spatial smooths
+- [x] Continuous spatial `gp()` smooths with the five `mgcv` correlation
+  functions, fixed-lambda smoother/prediction parity, REML/LAML parity, and
+  bootstrap (CUDA test written, not yet executed)
 - [ ] Discretized marginal bases and structured crossproducts for large data
 - [ ] Unconditional covariance including log-smoothing-parameter uncertainty
 - [ ] Basis-dimension, concurvity, rank, and conditioning diagnostics

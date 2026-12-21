@@ -165,7 +165,8 @@ in their separate sibling worktrees; remaining term families are pending.
   natural low-rank parameterizations;
 - [x] polygon-derived MRF adjacency with exact shared-vertex `mgcv::pol2nb`
   semantics and multiple region components;
-- [ ] continuous spatial smooth terms.
+- [x] low-rank Gaussian-process smooths with fixed correlation range,
+  absorbed centering, and direct `mgcv` REML parity.
 
 ### 12E — structured large-data backend
 

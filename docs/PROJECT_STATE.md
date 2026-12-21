@@ -909,18 +909,35 @@ coordinates while keeping GIS dependencies outside the numerical core.
 - all five R reference gates and all four end-to-end parity examples pass;
 - Ruff, dependency and bytecode checks, package build, strict Twine
   validation, and an isolated installed-wheel smoke test pass;
-- continuous spatial smooths remain the next structured basis slice;
+- continuous spatial smooths follow in Phase 12AC;
 - implementation head `c89829e` passed all 11/11 GitHub CI jobs
   ([run 31279678278](https://github.com/martinoni/torchgamlss/actions/runs/31279678278)),
   including Python 3.10--3.13 on Linux and Windows.
 
+### Phase 12AC — continuous spatial smooths implemented locally
+
+- `GaussianProcessSmooth` and formula `gp()` follow `mgcv` `bs="gp"`:
+  spherical, power-exponential, and Matern 3/2, 5/2, and 7/2 correlations, a
+  fixed range defaulting to the largest knot distance, a linear trend, and an
+  optional stationary form;
+- penalized coordinates are rescaled so the raw penalty is the identity,
+  which leaves the smoother and lambda unchanged;
+- distances avoid the matrix-multiplication shortcut of `torch.cdist`, which
+  loses about half the digits near coincident points;
+- six fixed-lambda fits and nine predictions, three of them extrapolations,
+  agree with `mgcv` 1.9-1 within `3e-9`. That residual comes from the default
+  Lanczos tolerance in `mgcv`: against an exact eigendecomposition the largest
+  case agrees within `2e-14`;
+- the LAML lambda agrees with `mgcv` `gaulss` REML;
+- the correlation range is fixed, not estimated; the CUDA test and the
+  GitHub CI have not been run for this slice.
+
 ### Later slices
 
-1. continuous spatial smooth terms;
-2. discretized marginal bases and structured crossproducts;
-3. unconditional inference and smoothing-uncertainty-aware information
+1. discretized marginal bases and structured crossproducts;
+2. unconditional inference and smoothing-uncertainty-aware information
    criteria;
-4. basis-dimension, concurvity, rank, and conditioning diagnostics.
+3. basis-dimension, concurvity, rank, and conditioning diagnostics.
 
 ## Open design decisions
 
@@ -950,7 +967,7 @@ whose internal representation is already available.
 
 ## Resume point
 
-The next technical slice should implement a continuous spatial basis, starting
-with a scoped dense construction and explicit parity target. Rebase onto
+The next technical slice should implement discretized marginal bases and
+structured crossproducts, starting from a measured dense baseline. Rebase onto
 `main` only after stacked dependencies merge. Do not merge any existing draft
 PR without explicit user authorization.

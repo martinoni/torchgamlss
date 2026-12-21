@@ -83,6 +83,7 @@ from torchgamlss.smooths import (
     AdaptivePSpline,
     AdaptiveTensorPSpline,
     CyclicPSpline,
+    GaussianProcessSmooth,
     MarkovRandomField,
     PSpline,
     ShrinkagePSpline,
@@ -150,6 +151,8 @@ def _tensor_smooth_from_formula(
 ) -> SmoothTerm:
     if spec.kind == "tp":
         return ThinPlateSpline.from_data(covariates, **dict(spec.options))
+    if spec.kind == "gp":
+        return GaussianProcessSmooth.from_data(covariates, **dict(spec.options))
     if spec.kind == "ad":
         return AdaptiveTensorPSpline.from_data(
             covariates,

@@ -1,0 +1,7 @@
+"case","coefficients","penalty_nullity","correlation_range","smoothing_parameter"
+"matern32_default",19,2,1.32062345676545,0.8
+"spherical",19,2,0.6,0.8
+"power_exponential",19,2,0.5,0.8
+"matern52_stationary",19,0,0.3,0.8
+"matern72",19,2,0.2,0.8
+"univariate",11,1,0.4,0.8

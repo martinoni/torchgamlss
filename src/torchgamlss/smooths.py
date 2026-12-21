@@ -201,6 +201,54 @@ def _thin_plate_kernel(
     return constant * squared_distance.pow(penalty_order - dimension / 2)
 
 
+GAUSSIAN_PROCESS_CORRELATIONS = (
+    "spherical",
+    "power_exponential",
+    "matern32",
+    "matern52",
+    "matern72",
+)
+
+
+def _euclidean_distance(left: Tensor, right: Tensor) -> Tensor:
+    # The matrix-multiplication shortcut loses half the digits of small
+    # distances, which correlation functions depend on linearly at the origin.
+    return torch.cdist(
+        left,
+        right,
+        compute_mode="donot_use_mm_for_euclid_dist",
+    )
+
+
+def _gaussian_process_correlation(
+    left: Tensor,
+    right: Tensor,
+    correlation: str,
+    correlation_range: float,
+    power: float,
+) -> Tensor:
+    """Evaluate the correlation functions of ``mgcv`` ``bs="gp"``."""
+    distance = _euclidean_distance(left, right) / correlation_range
+    if correlation == "spherical":
+        values = 1.0 - 1.5 * distance + 0.5 * distance.pow(3)
+        return torch.where(distance <= 1.0, values, torch.zeros_like(values))
+    if correlation == "power_exponential":
+        return torch.exp(-distance.pow(power))
+    decay = torch.exp(-distance)
+    if correlation == "matern32":
+        return (1.0 + distance) * decay
+    if correlation == "matern52":
+        return (1.0 + distance + distance.square() / 3.0) * decay
+    if correlation == "matern72":
+        return (
+            1.0
+            + distance
+            + 0.4 * distance.square()
+            + distance.pow(3) / 15.0
+        ) * decay
+    raise ValueError(f"unsupported correlation: {correlation!r}")
+
+
 def _mgcv_pspline_basis_state(
     covariate: Tensor,
     basis_size: int,
@@ -2835,6 +2883,318 @@ class ThinPlateSpline(SmoothTerm):
             dim=1,
         )
         return full_basis @ self._basis_transform
+
+    def penalty_matrix(self) -> Tensor:
+        return self._penalty_root
+
+    def penalty_matrices(self) -> tuple[Tensor, ...]:
+        return (self._penalty,)
+
+    def constraints(self, covariates: Tensor) -> Tensor:
+        design = self.design(covariates)
+        return design.new_empty((0, design.shape[1]))
+
+    @property
+    def penalty_nullity(self) -> int:
+        return self._penalty_nullity
+
+    @property
+    def linear_design_overlap(self) -> int:
+        return 0
+
+
+class GaussianProcessSmooth(SmoothTerm):
+    """Low-rank continuous spatial smooth with a Gaussian-process kernel.
+
+    The construction follows ``mgcv`` ``bs="gp"`` (Kammann and Wand, 2003):
+    a correlation function with a fixed range defines both the radial basis
+    and its penalty, the leading eigenvectors of the knot correlation matrix
+    give the low-rank basis, and an unpenalized polynomial trend is added.
+    ``stationary=True`` drops the linear trend.
+
+    Penalized coordinates are rescaled so the raw radial penalty is the
+    identity. This leaves the smoother, its predictions, and the meaning of
+    the smoothing parameter unchanged while avoiding the conditioning of the
+    raw correlation eigenvalues. The empirical sum-to-zero constraint is
+    absorbed into the stored prediction mapping.
+    """
+
+    def __init__(
+        self,
+        training_covariates: Tensor,
+        smoothing_parameter: float | None = None,
+        *,
+        initial_smoothing_parameter: float = 1.0,
+        basis_size: int | None = None,
+        correlation: str = "matern32",
+        correlation_range: float | None = None,
+        power: float = 1.0,
+        stationary: bool = False,
+        max_knots: int = 500,
+    ) -> None:
+        super().__init__()
+        covariates = ThinPlateSpline._as_covariate_matrix(
+            training_covariates,
+            expected_dimension=None,
+            context="training covariates",
+        )
+        if covariates.shape[0] < 2:
+            raise ValueError("training covariates must contain at least two rows")
+        dimension = covariates.shape[1]
+        if correlation not in GAUSSIAN_PROCESS_CORRELATIONS:
+            raise ValueError(
+                "correlation must be one of "
+                f"{', '.join(GAUSSIAN_PROCESS_CORRELATIONS)}"
+            )
+        if correlation == "spherical" and dimension > 3:
+            raise ValueError(
+                "the spherical correlation is only valid for at most three "
+                "covariates"
+            )
+        if correlation_range is not None and (
+            not math.isfinite(correlation_range) or correlation_range <= 0
+        ):
+            raise ValueError("correlation_range must be finite and positive")
+        if not math.isfinite(power) or not 0 < power <= 2:
+            raise ValueError("power must be in the interval (0, 2]")
+        if correlation != "power_exponential" and power != 1.0:
+            raise ValueError(
+                "power is only used by the power_exponential correlation"
+            )
+        if not isinstance(stationary, bool):
+            raise ValueError("stationary must be a boolean")
+        if smoothing_parameter is not None and (
+            not math.isfinite(smoothing_parameter) or smoothing_parameter < 0
+        ):
+            raise ValueError("smoothing_parameter must be finite and non-negative")
+        if (
+            not math.isfinite(initial_smoothing_parameter)
+            or initial_smoothing_parameter <= 0
+        ):
+            raise ValueError(
+                "initial_smoothing_parameter must be finite and positive"
+            )
+        if isinstance(max_knots, bool) or not isinstance(max_knots, int):
+            raise ValueError("max_knots must be an integer")
+        if max_knots < 2:
+            raise ValueError("max_knots must be at least 2")
+        if basis_size is None:
+            effective_basis_size = (
+                dimension + 1 + (10, 30, 100)[min(dimension, 3) - 1]
+            )
+        else:
+            if isinstance(basis_size, bool) or not isinstance(basis_size, int):
+                raise ValueError("basis_size must be an integer")
+            effective_basis_size = basis_size
+        if effective_basis_size < dimension + 2:
+            raise ValueError(
+                "basis_size must be at least the number of covariates plus 2"
+            )
+        if max_knots < effective_basis_size:
+            raise ValueError("max_knots must be at least basis_size")
+
+        coordinate_shift = covariates.mean(dim=0)
+        centered = covariates - coordinate_shift
+        knots = torch.unique(centered, dim=0)
+        if knots.shape[0] < effective_basis_size:
+            raise ValueError(
+                "Gaussian-process term has fewer unique covariate combinations "
+                "than basis_size"
+            )
+        if knots.shape[0] > max_knots:
+            indices = torch.linspace(
+                0,
+                knots.shape[0] - 1,
+                max_knots,
+                dtype=covariates.dtype,
+                device=covariates.device,
+            ).round().to(dtype=torch.long)
+            knots = knots.index_select(0, indices)
+
+        effective_range = (
+            float(_euclidean_distance(knots, knots).max())
+            if correlation_range is None
+            else float(correlation_range)
+        )
+        nullity = 1 if stationary else dimension + 1
+        penalized_size = effective_basis_size - nullity
+        eigenvalues, eigenvectors = torch.linalg.eigh(
+            _gaussian_process_correlation(
+                knots,
+                knots,
+                correlation,
+                effective_range,
+                power,
+            )
+        )
+        # A valid correlation matrix is PSD, so the largest eigenvalues are
+        # also the largest in magnitude, as retained by mgcv.
+        eigenvalues = eigenvalues[-penalized_size:].flip(0)
+        eigenvectors = eigenvectors[:, -penalized_size:].flip(1)
+        eigenvalue_tolerance = (
+            10.0
+            * torch.finfo(covariates.dtype).eps
+            * knots.shape[0]
+            * float(eigenvalues[0])
+        )
+        if float(eigenvalues[-1]) <= eigenvalue_tolerance:
+            raise ValueError(
+                "the Gaussian-process correlation matrix is numerically rank "
+                "deficient for basis_size; reduce basis_size or "
+                "correlation_range"
+            )
+
+        transform = covariates.new_zeros(
+            (knots.shape[0] + nullity, effective_basis_size)
+        )
+        transform[: knots.shape[0], :penalized_size] = (
+            eigenvectors / eigenvalues.sqrt()
+        )
+        transform[knots.shape[0] :, penalized_size:] = torch.eye(
+            nullity,
+            dtype=covariates.dtype,
+            device=covariates.device,
+        )
+
+        self.dimension = dimension
+        self.basis_size = effective_basis_size
+        self.correlation = correlation
+        self.power = float(power)
+        self.stationary = stationary
+        self.max_knots = max_knots
+        self._penalty_nullity = nullity - 1
+        self._estimates_smoothing_parameter = smoothing_parameter is None
+        self.register_buffer("coordinate_shift", coordinate_shift)
+        self.register_buffer("knots", knots)
+        self.register_buffer(
+            "_correlation_range_value",
+            covariates.new_tensor(effective_range),
+        )
+
+        raw_design = self._full_basis(centered) @ transform
+        if not stationary:
+            trend_scale = (
+                raw_design[:, penalized_size + 1 :].square().mean(dim=0).sqrt()
+            )
+            if bool((trend_scale <= torch.finfo(covariates.dtype).tiny).any()):
+                raise ValueError("Gaussian-process covariates must not be constant")
+            raw_design[:, penalized_size + 1 :] /= trend_scale
+            transform[:, penalized_size + 1 :] /= trend_scale
+            trend_values = torch.linalg.svdvals(raw_design[:, penalized_size:])
+            if float(trend_values[-1]) <= (
+                100.0
+                * torch.finfo(covariates.dtype).eps
+                * raw_design.shape[0]
+                * float(trend_values[0])
+            ):
+                raise ValueError("Gaussian-process linear trend is rank deficient")
+
+        _, _, right_vectors = torch.linalg.svd(
+            raw_design.sum(dim=0, keepdim=True),
+            full_matrices=True,
+        )
+        centering_transform = right_vectors.mT[:, 1:]
+        penalty_root = centering_transform[:penalized_size]
+        self.register_buffer("_basis_transform", transform @ centering_transform)
+        self.register_buffer("_penalty_root", penalty_root.clone())
+        self.register_buffer("_penalty", penalty_root.mT @ penalty_root)
+        self.register_buffer(
+            "_smoothing_parameter_value",
+            covariates.new_tensor(
+                initial_smoothing_parameter
+                if smoothing_parameter is None
+                else smoothing_parameter
+            ),
+        )
+        self.coefficients = nn.Parameter(
+            covariates.new_zeros(effective_basis_size - 1)
+        )
+
+    @classmethod
+    def from_data(
+        cls,
+        covariates: Tensor,
+        smoothing_parameter: float | None = None,
+        *,
+        initial_smoothing_parameter: float = 1.0,
+        basis_size: int | None = None,
+        correlation: str = "matern32",
+        correlation_range: float | None = None,
+        power: float = 1.0,
+        stationary: bool = False,
+        max_knots: int = 500,
+    ) -> GaussianProcessSmooth:
+        """Construct a Gaussian-process basis from its training locations."""
+        return cls(
+            covariates,
+            smoothing_parameter,
+            initial_smoothing_parameter=initial_smoothing_parameter,
+            basis_size=basis_size,
+            correlation=correlation,
+            correlation_range=correlation_range,
+            power=power,
+            stationary=stationary,
+            max_knots=max_knots,
+        )
+
+    @property
+    def correlation_range(self) -> float:
+        return float(self._correlation_range_value)
+
+    @property
+    def smoothing_parameter(self) -> float:
+        return float(self._smoothing_parameter_value)
+
+    @property
+    def estimates_smoothing_parameter(self) -> bool:
+        return self._estimates_smoothing_parameter
+
+    @property
+    def smoothing_method(self) -> str | None:
+        return "LAML" if self.estimates_smoothing_parameter else None
+
+    def _set_fitted_smoothing_parameter(self, value: float) -> None:
+        if not math.isfinite(value) or value < 0:
+            raise ValueError(
+                "fitted smoothing parameter must be finite and non-negative"
+            )
+        if not self.estimates_smoothing_parameter and value != self.smoothing_parameter:
+            raise RuntimeError(
+                "This Gaussian-process smooth has a fixed smoothing parameter"
+            )
+        self._smoothing_parameter_value.fill_(value)
+
+    def _full_basis(self, centered: Tensor) -> Tensor:
+        columns = [
+            _gaussian_process_correlation(
+                centered,
+                self.knots,
+                self.correlation,
+                self.correlation_range,
+                self.power,
+            ),
+            torch.ones_like(centered[:, :1]),
+        ]
+        if not self.stationary:
+            columns.append(centered)
+        return torch.cat(columns, dim=1)
+
+    def basis(self, covariates: Tensor) -> Tensor:
+        matrix = ThinPlateSpline._as_covariate_matrix(
+            covariates,
+            expected_dimension=self.dimension,
+            context="Gaussian-process covariates",
+        )
+        if (
+            matrix.dtype != self.knots.dtype
+            or matrix.device != self.knots.device
+        ):
+            raise ValueError(
+                "Gaussian-process covariates must match the term dtype and device"
+            )
+        return self._full_basis(matrix - self.coordinate_shift) @ (
+            self._basis_transform
+        )
 
     def penalty_matrix(self) -> Tensor:
         return self._penalty_root

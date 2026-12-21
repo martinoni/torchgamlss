@@ -15,6 +15,8 @@ from formulaic.errors import DataMismatchWarning, FormulaicError
 from formulaic.model_matrix import ModelMatrices, ModelMatrix
 from torch import Tensor
 
+from torchgamlss.smooths import GAUSSIAN_PROCESS_CORRELATIONS
+
 
 def _identity_transform(value: Any, *args: Any, **kwargs: Any) -> Any:
     del args, kwargs
@@ -140,6 +142,7 @@ _FORMULA_CONTEXT = {
     "ad": _identity_transform,
     "mrf": _mrf_transform,
     "tp": _identity_transform,
+    "gp": _identity_transform,
     "te": _identity_transform,
     "ti": _identity_transform,
 }
@@ -519,6 +522,7 @@ def _special_factors(
                     "ad",
                     "mrf",
                     "tp",
+                    "gp",
                     "te",
                     "ti",
                 }
@@ -527,9 +531,8 @@ def _special_factors(
             if call is None:
                 if nested_special:
                     raise ValueError(
-                        "pb(), pbc(), pbz(), ad(), mrf(), tp(), te(), ti(), "
-                        "and "
-                        "offset() must be "
+                        "pb(), pbc(), pbz(), ad(), mrf(), tp(), gp(), te(), "
+                        "ti(), and offset() must be "
                         "standalone "
                         "additive formula terms"
                     )
@@ -537,8 +540,8 @@ def _special_factors(
             name, parsed_call = call
             if len(term.factors) != 1:
                 raise ValueError(
-                    "pb(), pbc(), pbz(), ad(), mrf(), tp(), te(), ti(), and "
-                    "offset() cannot be "
+                    "pb(), pbc(), pbz(), ad(), mrf(), tp(), gp(), te(), ti(), "
+                    "and offset() cannot be "
                     "used in formula interactions"
                 )
             if name == "offset":
@@ -548,24 +551,28 @@ def _special_factors(
                 offsets[expression] = covariate
                 continue
 
-            if name in {"tp", "te", "ti"} or (
+            if name in {"tp", "gp", "te", "ti"} or (
                 name == "ad" and len(parsed_call.args) == 2
             ):
                 covariates = (
-                    _thin_plate_covariates(parsed_call)
-                    if name == "tp"
+                    _isotropic_covariates(parsed_call, name)
+                    if name in {"tp", "gp"}
                     else _tensor_covariates(parsed_call, name)
                 )
                 options = (
                     _thin_plate_options(parsed_call, len(covariates))
                     if name == "tp"
                     else (
-                        _adaptive_options(parsed_call, len(covariates))
-                        if name == "ad"
-                        else _tensor_options(
-                            parsed_call,
-                            name,
-                            len(covariates),
+                        _gaussian_process_options(parsed_call)
+                        if name == "gp"
+                        else (
+                            _adaptive_options(parsed_call, len(covariates))
+                            if name == "ad"
+                            else _tensor_options(
+                                parsed_call,
+                                name,
+                                len(covariates),
+                            )
                         )
                     )
                 )
@@ -629,7 +636,7 @@ def _special_call(expression: str) -> tuple[str, ast.Call] | None:
         isinstance(node, ast.Call)
         and isinstance(node.func, ast.Name)
         and node.func.id
-        in {"offset", "pb", "pbc", "pbz", "ad", "mrf", "tp", "te", "ti"}
+        in {"offset", "pb", "pbc", "pbz", "ad", "mrf", "tp", "gp", "te", "ti"}
     ):
         return node.func.id, node
     return None
@@ -652,13 +659,16 @@ def _tensor_covariates(call: ast.Call, function_name: str) -> tuple[str, ...]:
     return tuple(argument.id for argument in call.args)
 
 
-def _thin_plate_covariates(call: ast.Call) -> tuple[str, ...]:
+def _isotropic_covariates(
+    call: ast.Call,
+    function_name: str,
+) -> tuple[str, ...]:
     if not call.args or any(
         not isinstance(argument, ast.Name) for argument in call.args
     ):
         raise ValueError(
-            "tp() requires one or more simple numeric column names followed "
-            "by keyword options"
+            f"{function_name}() requires one or more simple numeric column "
+            "names followed by keyword options"
         )
     return tuple(argument.id for argument in call.args)
 
@@ -817,6 +827,81 @@ def _thin_plate_options(
         raise ValueError(
             "tp() accepts either lambda_ or initial_lambda_, not both"
         )
+    return options
+
+
+def _gaussian_process_options(call: ast.Call) -> dict[str, Any]:
+    aliases = {
+        "initial_lambda_": "initial_smoothing_parameter",
+        "k": "basis_size",
+        "lambda_": "smoothing_parameter",
+        "range": "correlation_range",
+    }
+    allowed = {
+        "basis_size",
+        "correlation",
+        "correlation_range",
+        "initial_smoothing_parameter",
+        "m",
+        "max_knots",
+        "name",
+        "power",
+        "smoothing_parameter",
+        "stationary",
+    }
+    options: dict[str, Any] = {}
+    for keyword in call.keywords:
+        if keyword.arg is None:
+            raise ValueError("gp() does not accept expanded keyword arguments")
+        name = aliases.get(keyword.arg, keyword.arg)
+        if name not in allowed:
+            raise ValueError(f"unsupported gp() option: {keyword.arg!r}")
+        if name in options:
+            raise ValueError(f"duplicate gp() option: {name!r}")
+        try:
+            options[name] = ast.literal_eval(keyword.value)
+        except (ValueError, TypeError) as error:
+            raise ValueError(f"gp() option {name!r} must be a literal") from error
+    if (
+        "smoothing_parameter" in options
+        and "initial_smoothing_parameter" in options
+    ):
+        raise ValueError(
+            "gp() accepts either lambda_ or initial_lambda_, not both"
+        )
+    if "m" in options:
+        definition = options.pop("m")
+        named = {"correlation", "correlation_range", "power", "stationary"}
+        if named & options.keys():
+            raise ValueError(
+                "gp() accepts either m or the named correlation options, not both"
+            )
+        options.update(_mgcv_gaussian_process_definition(definition))
+    return options
+
+
+def _mgcv_gaussian_process_definition(definition: Any) -> dict[str, Any]:
+    """Translate the ``m`` argument of ``mgcv::s(..., bs="gp")``."""
+    values = definition if isinstance(definition, tuple) else (definition,)
+    if not 1 <= len(values) <= 3 or any(
+        isinstance(value, bool) or not isinstance(value, (int, float))
+        for value in values
+    ):
+        raise ValueError(
+            "gp() m must be a correlation code or a (code, range, power) tuple"
+        )
+    code = values[0]
+    if abs(code) not in range(1, len(GAUSSIAN_PROCESS_CORRELATIONS) + 1):
+        raise ValueError("gp() m correlation code must be 1 to 5 in magnitude")
+    correlation = GAUSSIAN_PROCESS_CORRELATIONS[int(abs(code)) - 1]
+    options: dict[str, Any] = {
+        "correlation": correlation,
+        "stationary": code < 0,
+    }
+    if len(values) > 1 and values[1] > 0:
+        options["correlation_range"] = float(values[1])
+    if len(values) > 2 and correlation == "power_exponential":
+        options["power"] = float(values[2])
     return options
 
 

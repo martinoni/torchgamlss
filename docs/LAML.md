@@ -397,6 +397,10 @@ directly with LAML; fixed terms can also be fitted through RS, CG, L-BFGS, or
 mini-batch optimization. Bootstrap LAML refits retain the fitted spectral
 basis and reselect lambda on each resampled response.
 
+Formula `gp()` contributes one Gaussian-process penalty and follows the same
+fixed, automatic, and bootstrap paths as `tp()`. Its correlation range is part
+of the basis and is not selected by LAML.
+
 Formula `ad()` contributes one penalty coordinate for every column of its
 local roughness basis. For example, `ad(x, k=20, m=5)` has a 20-column raw
 function basis, an absorbed centering constraint, and five jointly selected

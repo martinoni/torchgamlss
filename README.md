@@ -95,6 +95,9 @@ The current implementation contains:
 - low-rank isotropic thin-plate regression splines through `tp()`, with
   `mgcv`-equivalent spectral truncation, absorbed centering, prediction,
   whole-model LAML selection, bootstrap, and CPU/CUDA execution;
+- low-rank continuous spatial smooths through `gp()`, with the five `mgcv`
+  Gaussian-process correlation functions, optional stationarity, absorbed
+  centering, whole-model LAML selection, and bootstrap;
 - one- and two-dimensional adaptive P-splines through `ad()`, with local
   roughness fields represented by multiple jointly selected directional and
   mixed-derivative penalties and invariant fixed-smoother parity with `mgcv`;
@@ -269,6 +272,8 @@ Rscript tools/generate_mgcv_tensor_reference.R
 Rscript tools/generate_mgcv_tensor_reference.R --check
 Rscript tools/generate_mgcv_laml_reference.R
 Rscript tools/generate_mgcv_laml_reference.R --check
+Rscript tools/generate_mgcv_gp_reference.R
+Rscript tools/generate_mgcv_gp_reference.R --check
 Rscript tools/generate_mixture_references.R
 Rscript tools/generate_mixture_references.R --check
 Rscript tools/generate_inflated_references.R
