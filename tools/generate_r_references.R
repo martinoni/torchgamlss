@@ -4200,10 +4200,14 @@ if (check_only) {
     pb_gcv_coefficient_reference_path,
     tolerance = 1e-6
   )
+  # Criterion-selected lambdas come from optimize(), whose default tolerance
+  # is about 1e-4, and move by a few 1e-6 across R builds and platforms. The
+  # Python CG tests accept 2e-4 absolute for the GCV lambda (about 5e-6
+  # relative here), so the self-check uses the same precision.
   assert_close(
     cg_smooth_reference,
     cg_smooth_reference_path,
-    tolerance = 1e-6,
+    tolerance = 5e-6,
     ignored_numeric_columns = "outer_iterations"
   )
   assert_close(
