@@ -546,6 +546,20 @@ selection, ten-replicate bootstrap reselection, and local CUDA execution. The
 R generator records the `mgcv` version and checks these fixtures in the core R
 gate.
 
+## Gaussian-process smooths
+
+The Gaussian-process fixtures use `mgcv::smoothCon()` with `bs="gp"`, an
+absorbed sum-to-zero constraint, and penalty scaling disabled. Five
+two-dimensional cases cover every correlation function, including one
+stationary form, and a sixth covers the univariate defaults. With fixed
+`lambda=0.8`, 120 fitted values and nine predictions, three of them outside
+the training region, agree within `3e-9`.
+
+`mgcv` truncates the basis with a Lanczos solver whose default tolerance is
+about `1e-8`; Torch uses an exact eigendecomposition, so the tests allow
+`2e-8`. A separate `gaulss()` REML fit checks the selected smoothing
+parameter, sigma, and fitted mean.
+
 ## Adaptive P-splines
 
 The adaptive fixture uses one-dimensional
@@ -731,6 +745,8 @@ Rscript tools/generate_mgcv_tensor_reference.R
 Rscript tools/generate_mgcv_tensor_reference.R --check
 Rscript tools/generate_mgcv_laml_reference.R
 Rscript tools/generate_mgcv_laml_reference.R --check
+Rscript tools/generate_mgcv_gp_reference.R
+Rscript tools/generate_mgcv_gp_reference.R --check
 Rscript tools/generate_mixture_references.R
 Rscript tools/generate_mixture_references.R --check
 Rscript tools/generate_inflated_references.R

@@ -477,6 +477,19 @@ resulting smoothing and prediction operators agree at floating-point
 precision; matching individual basis columns is neither required nor stable
 because eigenvector signs and rotations are arbitrary.
 
+## Translating `mgcv` Gaussian-process smooths
+
+| `mgcv` formula | TorchGAMLSS formula |
+| --- | --- |
+| `s(x, z, bs="gp")` | `gp(x, z)` |
+| `s(x, z, bs="gp", k=30, m=c(4, 0.5))` | `gp(x, z, k=30, m=(4, 0.5))` |
+| `s(x, z, bs="gp", m=c(2, 0.5, 1.5))` | `gp(x, z, m=(2, 0.5, 1.5))` |
+| stationary, `m=c(-3, 0.5)` | `gp(x, z, m=(-3, 0.5))` |
+| fixed smoothing parameter | `gp(x, z, lambda_=2.5)` |
+
+The named options `correlation`, `range`, `power`, and `stationary` are an
+alternative to `m`.
+
 ## Translating `mgcv` adaptive smooths
 
 The one-dimensional adaptive P-spline maps to `ad()`:
@@ -1105,7 +1118,7 @@ Important exclusions include:
 - response families outside the currently documented base and composed
   family catalog;
 - smoothers other than the implemented `pb()`, `pbc()`, `pbz()`, one- and
-  two-dimensional `ad()`, full-rank `mrf()`, `tp()`, and P-spline
+  two-dimensional `ad()`, full-rank `mrf()`, `tp()`, `gp()`, and P-spline
   `te()`/`ti()` slices;
 - transformed smooth covariates and tensor LAML beyond the standard Normal
   location-scale, Poisson log-mean, NBI mean/dispersion, Gamma mean/CV, and

@@ -37,6 +37,7 @@ from torchgamlss import (
     FiniteMixture,
     GAMLSSLAMLResult,
     Gamma,
+    GaussianProcessSmooth,
     GeneralizedGamma,
     InverseGaussian,
     LAMLControl,
@@ -398,6 +399,13 @@ def main() -> None:
     )["mu"]
     if not torch.isfinite(thin_plate_prediction).all():
         raise RuntimeError("installed tp() prediction is non-finite")
+    gaussian_process = GaussianProcessSmooth.from_data(
+        torch.stack((thin_plate_x, thin_plate_z), dim=1),
+        1.0,
+        basis_size=10,
+    )
+    if gaussian_process.coefficients.numel() != 9:
+        raise RuntimeError("installed gp() basis has the wrong dimension")
 
     adaptive_x = torch.linspace(-1.0, 1.0, 70, dtype=torch.float64)
     adaptive_y = (

@@ -11,6 +11,9 @@ Development cycle toward the third alpha release.
 
 ### Added
 
+- `GaussianProcessSmooth` and formula `gp()` continuous spatial smooths with
+  the five `mgcv` `bs="gp"` correlation functions, optional stationarity,
+  LAML selection, bootstrap, and `mgcv` parity fixtures.
 - A generic dense penalized weighted least-squares solver supporting multiple
   fixed coefficient-space penalties, linear constraints through null-space
   reparameterization, effective degrees of freedom, rank diagnostics, and
