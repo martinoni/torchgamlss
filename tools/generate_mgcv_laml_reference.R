@@ -1148,6 +1148,17 @@ check_reference <- function(actual, path, label) {
           )
         )
       }
+    } else if (grepl("_version$", column)) {
+      # Package versions are provenance; the numeric checks decide parity.
+      if (!identical(generated[[column]], expected[[column]])) {
+        warning(
+          "Reference package version differs for ", column, ": generated ",
+          paste(unique(generated[[column]]), collapse = ", "),
+          ", reference ",
+          paste(unique(expected[[column]]), collapse = ", "),
+          call. = FALSE
+        )
+      }
     } else if (!identical(
       generated[[column]],
       expected[[column]]
