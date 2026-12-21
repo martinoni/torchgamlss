@@ -9,6 +9,7 @@ The current numerical reference is:
 
 - `gamlss` 5.5-0;
 - `gamlss.dist` 6.1-1;
+- `gamlss.inf` 1.0-2;
 - float64 Torch calculations.
 
 See [`PARITY.md`](PARITY.md) for the fixture protocol and verified numerical
@@ -80,6 +81,11 @@ from `fit`.
 | `BCPE()` | `BCPE()` or `BoxCoxPowerExponential()` | `mu`, `sigma`, `nu`, `tau` | identity, log, identity, log |
 | `TF()` | `TF()` or `StudentT()` | `mu`, `sigma`, `nu` | identity, log, log |
 | `PE()` | `PE()` or `PowerExponential()` | `mu`, `sigma`, `nu` | identity, log, log |
+| `ZIP()` | `ZIP()` or `ZeroInflatedPoisson()` | `mu`, `sigma` | log, logit |
+| `ZINBI()` | `ZINBI()` or `ZeroInflatedNegativeBinomial()` | `mu`, `sigma`, `nu` | log, log, logit |
+| `BEZI()` | `BEZI()` or `BetaZeroInflated()` | `mu`, `sigma`, `nu` | logit, log, logit |
+| `BEOI()` | `BEOI()` or `BetaOneInflated()` | `mu`, `sigma`, `nu` | logit, log, logit |
+| `BEINF()` | `BEINF()` or `BetaInflated()` | `mu`, `sigma`, `nu`, `tau` | logit, logit, log, log |
 
 The distribution conventions are the R conventions, not necessarily those
 of a similarly named `torch.distributions` class. In particular:
@@ -108,6 +114,63 @@ family = Normal(mu_link=LogLink())
 
 The public link classes are `IdentityLink`, `LogLink`, `LogitLink`, and
 `InverseLink`.
+
+## Translating inflated and adjusted models
+
+A zero-inflated Poisson model translates parameter by parameter:
+
+```r
+fit_r <- gamlss(
+  count ~ x + offset(log_exposure),
+  sigma.formula = ~ treatment,
+  family = ZIP(),
+  data = data
+)
+```
+
+```python
+from torchgamlss import GAMLSS, ZIP
+
+model = GAMLSS.from_formula(
+    ZIP(),
+    {
+        "mu": "count ~ x + offset(log_exposure)",
+        "sigma": "~ treatment",
+    },
+    data,
+)
+fit = model.fit_rs_data(data)
+```
+
+The specialized aliases preserve the R parameter names. In particular,
+`ZIP.sigma` and `ZINBI.nu` are direct zero-inflation probabilities.
+`BEZI.nu` and `BEOI.nu` are direct zero/one probabilities, while `BEINF.nu`
+and `BEINF.tau` are positive odds normalized with a reference weight of one
+for the continuous beta component.
+
+The generic `gamlss.inf` composition:
+
+```r
+dBEInf0to1 <- Inf0to1.d("BE", type.of.Inflation = "Zero&One")
+```
+
+maps to:
+
+```python
+from torchgamlss import Beta, PointMassFamily
+
+family = PointMassFamily(
+    Beta(),
+    points=(0.0, 1.0),
+    mass_parameter_names=("xi0", "xi1"),
+    parameterization="odds",
+)
+```
+
+For `type.of.Inflation="Zero"` or `"One"`, use one point, one `xi`
+parameter, and `parameterization="probability"`. See
+[`INFLATED.md`](INFLATED.md) for the exact component probabilities and the
+important difference between `BEZI.sigma` and `Beta.sigma`.
 
 ## Translating `gamlss.tr`
 
@@ -524,6 +587,65 @@ RS and CG use the generic constrained solver for the tensor update and retain
 the GAMLSS-compatible scalar solver for `pb()`. See
 [`TENSOR_SMOOTHS.md`](TENSOR_SMOOTHS.md).
 
+## Translating `gamlssMX()`
+
+R supplies one formula or list of formulas for the component models and an
+optional `pi.formula`. TorchGAMLSS makes every component and mixing predictor
+explicit:
+
+```r
+fit_r <- gamlssMX(
+  y ~ x,
+  pi.formula = ~ z,
+  family = NO,
+  K = 2,
+  data = data
+)
+```
+
+```python
+from torchgamlss import FiniteMixture, GAMLSS, Normal
+
+family = FiniteMixture([Normal(), Normal()])
+model = GAMLSS.from_formula(
+    family,
+    {
+        "component_1_mu": "y ~ x",
+        "component_1_sigma": "~ 1",
+        "component_2_mu": "~ x",
+        "component_2_sigma": "~ 1",
+        "mixing_1": "~ z",
+    },
+    data,
+)
+fit = model.fit_mixture_data(data)
+```
+
+`mixing_1` is the log-odds of component 1 against reference component 2. With
+three components, `mixing_1` and `mixing_2` both use component 3 as reference.
+Normalized probabilities are returned by
+`family.component_weights(model.predict_data(data))`.
+
+| `gamlss.mx` | TorchGAMLSS |
+| --- | --- |
+| `K` | number of families passed to `FiniteMixture` |
+| `prob` | `initial_parameters={"mixing_1": log(pi_1 / pi_K), ...}` |
+| `pi.formula` | formulas for `mixing_1`, ..., `mixing_{K-1}` |
+| `MX.control(cc=...)` | `MixtureControl(tolerance=...)` |
+| `MX.control(n.cyc=...)` | `MixtureControl(max_iterations=...)` |
+| `fit$G.deviance` | `fit.global_deviance` |
+| `fit$post.prob` | `fit.posterior_probabilities` |
+| `fit$prob` | `family.component_weights(parameters)` |
+
+TorchGAMLSS uses deterministic response partitions for initialization instead
+of `gamlssMX()`'s seeded random subsamples. Its M-step jointly optimizes the
+expected complete-data objective with Torch L-BFGS. Final likelihood and
+parameters are parity targets; EM and inner-optimizer iteration counts need
+not match.
+
+See [`MIXTURES.md`](MIXTURES.md) for shared parameters, label ordering,
+diagnostics, and current restrictions.
+
 ## Fitting algorithm mapping
 
 | R | TorchGAMLSS |
@@ -531,6 +653,7 @@ the GAMLSS-compatible scalar solver for `pb()`. See
 | `method=RS()` | `model.fit_rs_data(...)` |
 | `method=CG()` | `model.fit_cg_data(...)` |
 | `mgcv` REML/LAML smoothing selection | `model.fit_laml_data(...)` |
+| `gamlssMX()` | `model.fit_mixture_data(...)` |
 | no direct equivalent | `model.fit_data(...)` using Torch L-BFGS |
 
 The methods without the `_data` suffix are the low-level tensor equivalents:
@@ -979,7 +1102,8 @@ appropriate final quantities with explicit tolerances.
 TorchGAMLSS is pre-alpha and currently covers a focused subset of R `gamlss`.
 Important exclusions include:
 
-- families other than the ten listed above;
+- response families outside the currently documented base and composed
+  family catalog;
 - smoothers other than the implemented `pb()`, `pbc()`, `pbz()`, one- and
   two-dimensional `ad()`, full-rank `mrf()`, `tp()`, and P-spline
   `te()`/`ti()` slices;
@@ -994,7 +1118,9 @@ Important exclusions include:
 - profile-likelihood and robust covariance workflows;
 - nonparametric and cluster bootstrap intervals;
 - graphical diagnostics beyond the current four-panel residual plot;
-- exact P-spline extrapolation parity outside the training range.
+- exact P-spline extrapolation parity outside the training range;
+- automatic smoothing selection and neural predictors inside finite-mixture
+  EM M-steps.
 
 When translating an existing analysis, first reproduce the family,
 parameter formulas, weights, offsets, starting values, algorithm, and control

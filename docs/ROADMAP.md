@@ -126,19 +126,19 @@ next-session handoff are recorded in [`PROJECT_STATE.md`](PROJECT_STATE.md).
 
 ## Phase 10 — inflated and adjusted distributions
 
-- [ ] Generic point-mass composition at zero and one
-- [ ] Zero-inflated Poisson and negative-binomial families
-- [ ] Zero/one-inflated and adjusted beta families
-- [ ] R parity against `gamlss.inf` and `gamlss.dist`
-- [ ] Diagnostics for fitted boundary masses
+- [x] Generic point-mass composition at zero and one
+- [x] Zero-inflated Poisson and negative-binomial families
+- [x] Zero/one-inflated and adjusted beta families
+- [x] R parity against `gamlss.inf` and `gamlss.dist`
+- [x] Diagnostics for fitted boundary masses
 
 ## Phase 11 — finite mixtures
 
-- [ ] Mixture-family protocol with stable log-sum-exp likelihoods
-- [ ] Parameter sharing and component-specific predictors
-- [ ] Initialization and label-ordering conventions
-- [ ] R parity against `gamlss.mx`
-- [ ] Posterior component probabilities and mixture diagnostics
+- [x] Mixture-family protocol with stable log-sum-exp likelihoods
+- [x] Parameter sharing and component-specific predictors
+- [x] Initialization and label-ordering conventions
+- [x] R parity against `gamlss.mx`
+- [x] Posterior component probabilities and mixture diagnostics
 
 ## Phase 12 — additive-model ecosystem
 

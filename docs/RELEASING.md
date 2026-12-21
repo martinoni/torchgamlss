@@ -32,6 +32,8 @@ Rscript tools/generate_truncated_references.R --check
 Rscript tools/generate_censored_references.R --check
 Rscript tools/generate_mgcv_tensor_reference.R --check
 Rscript tools/generate_mgcv_laml_reference.R --check
+Rscript tools/generate_mixture_references.R --check
+Rscript tools/generate_inflated_references.R --check
 ```
 
 Build both supported distribution formats into a fresh output directory:
