@@ -99,7 +99,9 @@ Development cycle toward the third alpha release.
   decrease is below the rounding error of the objective. Such stalls moved
   the criterion to first order and made finite-difference outer Hessians
   depend on the platform.
-- R parity CI installs the `gamlss` versions recorded in the fixtures;
+- R parity CI installs the `gamlss` versions recorded in the fixtures, and
+  its self-checks of numerically differentiated scores and optimizer-selected
+  lambdas use the precision the Python tests already assume;
   version differences are reported as warnings and numeric tolerances still
   decide parity.
 - Finite-mixture EM checks monotonicity and convergence on the penalized
