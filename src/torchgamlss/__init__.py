@@ -88,10 +88,12 @@ from torchgamlss.inference import (
 from torchgamlss.laml import (
     GAMLSSLAMLResult,
     LAMLControl,
+    LAMLCovariance,
     LAMLHistoryEntry,
     NormalLAMLResult,
     fit_gamlss_laml,
     fit_normal_laml,
+    laml_covariance,
 )
 from torchgamlss.links import IdentityLink, InverseLink, Link, LogitLink, LogLink
 from torchgamlss.mixture_fitting import (
@@ -181,6 +183,7 @@ __all__ = [
     "InverseGaussian",
     "InverseLink",
     "LAMLControl",
+    "LAMLCovariance",
     "LAMLHistoryEntry",
     "Link",
     "LogLink",
@@ -243,6 +246,7 @@ __all__ = [
     "bucket_plot",
     "compare_models",
     "fit_gamlss_laml",
+    "laml_covariance",
     "fit_normal_laml",
     "row_tensor_product",
     "solve_discretized_penalized_least_squares",

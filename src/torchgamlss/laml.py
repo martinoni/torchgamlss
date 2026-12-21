@@ -174,6 +174,7 @@ class NormalLAMLResult:
     smoothing_parameter_slices: Mapping[tuple[str, str], slice] = field(
         default_factory=dict
     )
+    penalty_matrices: tuple[Tensor, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -226,6 +227,27 @@ class GAMLSSLAMLResult:
     smoothing_parameter_slices: Mapping[tuple[str, str], slice] = field(
         default_factory=dict
     )
+    penalty_matrices: tuple[Tensor, ...] = ()
+
+
+@dataclass(frozen=True)
+class LAMLCovariance:
+    """Coefficient covariance with and without smoothing-parameter uncertainty.
+
+    ``bayesian`` is the conditional posterior covariance ``(H + S)^-1``.
+    ``unconditional`` adds the first-order term ``J V_rho J'`` and the
+    second-order correction of Wood, Pya and Saefken (2016), as in
+    ``mgcv::vcov(..., unconditional = TRUE)``. ``coefficient_sensitivity`` is
+    ``J = d beta / d rho`` for the estimated log smoothing parameters and
+    ``smoothing_parameter_covariance`` the pseudoinverse of the outer Hessian.
+    """
+
+    bayesian: Tensor
+    unconditional: Tensor
+    first_order_correction: Tensor
+    second_order_correction: Tensor
+    coefficient_sensitivity: Tensor
+    smoothing_parameter_covariance: Tensor
 
 
 @dataclass(frozen=True)
@@ -1079,6 +1101,7 @@ def fit_normal_laml(
     assert isinstance(current, _ProfileEvaluation)
     mu_count = mu_design.shape[1]
     return NormalLAMLResult(
+        penalty_matrices=tuple(evaluator.penalty_matrices),
         coefficients=current.coefficients,
         mu_coefficients=current.coefficients[:mu_count],
         sigma_coefficients=current.coefficients[mu_count:],
@@ -1222,6 +1245,7 @@ def fit_gamlss_laml(
     current = optimization.profile
     assert isinstance(current, _GAMLSSProfileEvaluation)
     return GAMLSSLAMLResult(
+        penalty_matrices=tuple(evaluator.penalty_matrices),
         family=family.name,
         parameter_names=parameter_names,
         coefficients=current.coefficients,
@@ -2649,6 +2673,117 @@ def _initial_family_coefficients(
                 target,
             )
     return transform.mT @ full
+
+
+def laml_covariance(
+    result: NormalLAMLResult | GAMLSSLAMLResult,
+) -> LAMLCovariance:
+    """Return coefficient covariances that include smoothing uncertainty.
+
+    The construction follows ``mgcv`` for general families: the implicit
+    derivative ``J`` solves ``(H + S) J_j = -lambda_j S_j beta``, ``V_rho`` is
+    the pseudoinverse of the outer LAML Hessian with non-positive eigenvalues
+    dropped, and the second-order term propagates the derivative of the
+    Cholesky factor of ``H + S`` with ``(outer Hessian + I / 50)^-1``.
+
+    ``J V_rho J'`` does not depend on how the coefficients are parameterized;
+    the second-order term does, through the Cholesky factor, so it agrees
+    with ``mgcv`` only approximately when the bases differ.
+    """
+    if not result.penalty_matrices:
+        raise ValueError(
+            "the LAML result does not record its penalty matrices; refit it"
+        )
+    transform = result.coefficient_transform
+    information = _symmetrize(result.reduced_penalized_information)
+    reduced_coefficients = transform.mT @ result.coefficients
+    factor = torch.linalg.cholesky(information)
+    bayesian_reduced = torch.cholesky_inverse(factor)
+    estimated = [
+        index
+        for index, flag in enumerate(result.estimated_smoothing_parameters)
+        if flag
+    ]
+    count = transform.shape[1]
+    if not estimated:
+        zero = torch.zeros_like(bayesian_reduced)
+        bayesian = transform @ bayesian_reduced @ transform.mT
+        return LAMLCovariance(
+            bayesian=bayesian,
+            unconditional=bayesian,
+            first_order_correction=transform @ zero @ transform.mT,
+            second_order_correction=transform @ zero @ transform.mT,
+            coefficient_sensitivity=transform.new_zeros((transform.shape[0], 0)),
+            smoothing_parameter_covariance=transform.new_zeros((0, 0)),
+        )
+    penalty_derivatives = [
+        result.smoothing_parameters[index]
+        * _symmetrize(transform.mT @ result.penalty_matrices[index] @ transform)
+        for index in estimated
+    ]
+    sensitivity = -torch.cholesky_solve(
+        torch.stack(
+            [derivative @ reduced_coefficients for derivative in penalty_derivatives],
+            dim=1,
+        ),
+        factor,
+    )
+    hessian = _symmetrize(result.outer_hessian)
+    if hessian.shape[0] == len(result.estimated_smoothing_parameters) != len(
+        estimated
+    ):
+        hessian = hessian[estimated][:, estimated]
+    eigenvalues, eigenvectors = torch.linalg.eigh(hessian)
+    positive = eigenvalues > 0
+    inverse_root = torch.where(
+        positive,
+        eigenvalues.clamp_min(torch.finfo(eigenvalues.dtype).tiny).rsqrt(),
+        torch.zeros_like(eigenvalues),
+    )
+    smoothing_covariance = (eigenvectors * inverse_root.square()) @ eigenvectors.mT
+    weighted = (inverse_root.unsqueeze(1) * eigenvectors.mT) @ sensitivity.mT
+    first_order_reduced = weighted.mT @ weighted
+    regularized = (
+        eigenvectors
+        * (torch.where(positive, eigenvalues, torch.zeros_like(eigenvalues)) + 0.02)
+        .reciprocal()
+    ) @ eigenvectors.mT
+
+    # d R^-1 for the upper Cholesky factor R of H + S.
+    upper = factor.mT
+    identity = torch.eye(count, dtype=upper.dtype, device=upper.device)
+    upper_inverse = torch.linalg.solve_triangular(upper, identity, upper=True)
+    inverse_derivatives = []
+    for derivative in penalty_derivatives:
+        scaled = upper_inverse.mT @ derivative @ upper_inverse
+        projected = torch.triu(scaled) - 0.5 * torch.diag_embed(scaled.diagonal())
+        factor_derivative = projected @ upper
+        inverse_derivatives.append(
+            -upper_inverse @ factor_derivative @ upper_inverse
+        )
+    stacked = torch.stack(inverse_derivatives)
+    second_order_reduced = torch.einsum(
+        "ij,iab,jcb->ac",
+        regularized,
+        stacked,
+        stacked,
+    )
+    second_order_reduced = _symmetrize(second_order_reduced)
+
+    def full(matrix: Tensor) -> Tensor:
+        return _symmetrize(transform @ matrix @ transform.mT)
+
+    bayesian = full(bayesian_reduced)
+    first_order = full(first_order_reduced)
+    second_order = full(second_order_reduced)
+    return LAMLCovariance(
+        bayesian=bayesian,
+        unconditional=bayesian + first_order + second_order,
+        first_order_correction=first_order,
+        second_order_correction=second_order,
+        coefficient_sensitivity=transform @ sensitivity,
+        smoothing_parameter_covariance=smoothing_covariance,
+    )
 
 
 def _least_squares_start(

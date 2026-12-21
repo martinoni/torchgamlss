@@ -11,6 +11,9 @@ Development cycle toward the third alpha release.
 
 ### Added
 
+- `laml_covariance()` for coefficient covariance that includes the
+  uncertainty of LAML-selected smoothing parameters, with `mgcv` parity
+  fixtures.
 - `LAMLControl(discretize=True)` for faster whole-model LAML fits, and
   `max_values` for opt-in rounding.
 - `RSControl(discretize=True)` for faster RS fits with repeated smooth
