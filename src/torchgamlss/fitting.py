@@ -1041,38 +1041,42 @@ def _structured_predictors(
     design_matrices: Mapping[str, Tensor],
     smooth_covariates: Mapping[str, Mapping[str, Tensor]],
     max_values: int | None,
+    *,
+    include_linear: bool = False,
 ) -> dict[str, _StructuredPredictor]:
-    """Index the covariates of every predictor that has smooth terms."""
-    indexed: list[tuple[Tensor, DiscretizedCovariate]] = []
+    """Index covariates and build one structured design per predictor.
 
-    def index_covariate(values: Tensor) -> tuple[str, DiscretizedCovariate]:
+    Predictors without smooth terms are skipped unless ``include_linear`` is
+    set. All designs share one covariate mapping, so crossproducts between
+    predictors are available.
+    """
+    covariates: dict[str, DiscretizedCovariate] = {}
+    indexed: list[tuple[Tensor, str]] = []
+
+    def index_covariate(values: Tensor) -> str:
         # Sharing equal columns keeps the joint aggregation grids small.
-        for position, (known, covariate) in enumerate(indexed):
+        for known, key in indexed:
             if known.shape == values.shape and torch.equal(known, values):
-                return f"covariate_{position}", covariate
-        covariate = DiscretizedCovariate.from_data(values, max_values=max_values)
-        indexed.append((values, covariate))
-        return f"covariate_{len(indexed) - 1}", covariate
+                return key
+        key = f"covariate_{len(indexed)}"
+        covariates[key] = DiscretizedCovariate.from_data(
+            values,
+            max_values=max_values,
+        )
+        indexed.append((values, key))
+        return key
 
-    result = {}
+    parameter_terms: dict[str, list[DiscretizedTerm]] = {}
     for parameter in model.family.parameter_names:
         smooth_terms = model.smooth_terms[parameter]
-        if not smooth_terms:
+        if not smooth_terms and not include_linear:
             continue
         matrix = design_matrices[parameter]
-        rows = torch.arange(matrix.shape[0], device=matrix.device)
         # Linear columns keep one row per observation and are never rounded.
-        covariates = {
-            "linear": DiscretizedCovariate(
-                values=torch.arange(
-                    matrix.shape[0],
-                    dtype=matrix.dtype,
-                    device=matrix.device,
-                ),
-                index=rows,
-            )
-        }
-        terms = [DiscretizedTerm((("linear", matrix),))]
+        key = f"linear_{parameter}"
+        rows = torch.arange(matrix.shape[0], device=matrix.device)
+        covariates[key] = DiscretizedCovariate(rows.to(matrix.dtype), rows)
+        terms = [DiscretizedTerm(((key, matrix),))]
         for name, term in smooth_terms.items():
             values = smooth_covariates[parameter][name]
             columns = (
@@ -1080,16 +1084,23 @@ def _structured_predictors(
                 if isinstance(term, TensorProductSmooth)
                 else (values,)
             )
-            names = []
-            for column in columns:
-                key, covariate = index_covariate(column)
-                covariates[key] = covariate
-                names.append(key)
-            terms.append(DiscretizedTerm.from_smooth(term, names, covariates))
+            terms.append(
+                DiscretizedTerm.from_smooth(
+                    term,
+                    [index_covariate(column) for column in columns],
+                    covariates,
+                )
+            )
+        parameter_terms[parameter] = terms
+
+    result = {}
+    for parameter, terms in parameter_terms.items():
+        smooth_terms = model.smooth_terms[parameter]
         design = DiscretizedDesign(covariates, terms)
         smooth_slices = dict(
             zip(smooth_terms, design.term_slices[1:], strict=True)
         )
+        matrix = design_matrices[parameter]
         column_sums = design.crossproduct(matrix.new_ones(matrix.shape[0]))
         constraints = {}
         for name, term in smooth_terms.items():

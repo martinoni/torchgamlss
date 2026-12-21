@@ -957,9 +957,31 @@ coordinates while keeping GIS dependencies outside the numerical core.
   and mini-batch modules passed, including the R parity tests;
 - the dense path remains the default.
 
+### Phase 12AF — discretized LAML and outer-optimizer fixes
+
+- `LAMLControl(discretize=True)` assembles coefficient Hessians from
+  predictor-level derivatives and structured crossproducts; autograd still
+  supplies third and fourth derivatives through the weights;
+- with the option temporarily forced on, `test_laml.py` passed, including the
+  direct `mgcv` REML/LAML references;
+- a 5,000-row Normal model with `tp()`, `gp()`, and a smooth sigma matched an
+  `mgcv` 1.9-1 `gaulss` REML fit within `1e-6` in `mu` and `5e-6` in `sigma`
+  (checked by hand, not committed as a fixture);
+- two defects of the shared outer optimizer were fixed. The combined penalty
+  rank was re-estimated from a numerical threshold at every lambda, so the
+  criterion jumped when lambdas differed by many orders of magnitude, and the
+  first unscaled gradient step could clamp lambdas to their bounds. Together
+  they could stop the search far from the optimum with
+  `outer_converged=False`;
+- the penalty range is now fixed, its log determinant uses stacked roots, and
+  an outer step changes no log lambda by more than 3;
+- the outer gradient tolerance is absolute. On large data with a lambda that
+  tends to infinity, the iteration limit can be reached although the fitted
+  curves have settled.
+
 ### Later slices
 
-1. discretized CG and LAML;
+1. discretized CG and CUDA benchmarks;
 2. unconditional inference and smoothing-uncertainty-aware information
    criteria;
 3. basis-dimension, concurvity, rank, and conditioning diagnostics.
@@ -992,7 +1014,7 @@ whose internal representation is already available.
 
 ## Resume point
 
-The next technical slice should bring discretized crossproducts to the LAML
-inner Newton system and compare it with the dense LAML path. Rebase onto
+The next technical slice should propagate smoothing-parameter uncertainty
+from the outer LAML Hessian into coefficient covariance. Rebase onto
 `main` only after stacked dependencies merge. Do not merge any existing draft
 PR without explicit user authorization.

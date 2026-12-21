@@ -11,6 +11,8 @@ Development cycle toward the third alpha release.
 
 ### Added
 
+- `LAMLControl(discretize=True)` for faster whole-model LAML fits, and
+  `max_values` for opt-in rounding.
 - `RSControl(discretize=True)` for faster RS fits with repeated smooth
   covariate values, and `max_values` for opt-in rounding.
 - `DiscretizedDesign` structured crossproducts and
@@ -100,6 +102,10 @@ Development cycle toward the third alpha release.
 
 ### Fixed
 
+- The LAML criterion no longer jumps when smoothing parameters differ by many
+  orders of magnitude, and the first outer step no longer clamps them to their
+  bounds. Affected fits stopped away from the optimum with
+  `outer_converged=False`.
 - Finite-mixture EM checks monotonicity and convergence on the penalized
   deviance, so valid fits with smooth terms are no longer aborted when the
   unpenalized deviance rises.

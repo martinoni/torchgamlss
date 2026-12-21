@@ -1,4 +1,4 @@
-# Discretized designs and RS fitting
+# Discretized designs and fitting
 
 Large additive designs often have far fewer distinct covariate values than
 observations. `DiscretizedDesign` evaluates each marginal basis once per
@@ -29,7 +29,7 @@ their one-dimensional search.
   covariates without `max_values` gain little memory or evaluation time.
 - The linear block uses normal equations and is rejected as rank deficient
   sooner than in the dense path when its columns are nearly collinear.
-- CG, LAML, L-BFGS, and mixture fitting do not support this option yet.
+- CG, L-BFGS, and mixture fitting do not support this option yet.
 
 ```bash
 python tools/benchmark_discretized_rs.py
@@ -49,6 +49,42 @@ smooth covariate:
 With continuous covariates rounded to 200 values, 100,000 observations took
 0.73 s instead of 15.4 s. The largest difference was `0.0036` in `mu` and
 `0.0006` in `sigma`, for a residual standard deviation of about 0.5.
+
+## Discretized LAML fitting
+
+```python
+from torchgamlss import LAMLControl
+
+fit = model.fit_laml_data(data, control=LAMLControl(discretize=True))
+```
+
+The dense path differentiates the likelihood once per coefficient. With this
+option, the likelihood is differentiated with respect to the linear
+predictors, which takes one backward pass per distribution parameter, and the
+coefficient Hessian is assembled from structured crossproducts. The LAML
+criterion, implicit outer gradient, and exact outer Hessian are the same
+quantities, so the selected smoothing parameters agree when they are
+identified. A smoothing parameter that tends to infinity may stop at a
+different large value with the same fitted curve.
+
+`max_values`, linear columns, and prediction behave as described for RS. The
+option applies to whole-model fits through `fit_laml()` and
+`fit_laml_data()`, including bootstrap refits.
+
+```bash
+python tools/benchmark_discretized_laml.py
+```
+
+One run on a two-core CPU with Torch 2.16, for
+`mu ~ w + te(x, z) + pb(v)` and `sigma ~ v`, with 91 coefficients, three
+selected lambdas, and 100 distinct values per smooth covariate:
+
+| Observations | Dense LAML | Discretized LAML | Largest log-lambda difference |
+| ---: | ---: | ---: | ---: |
+| 1,000 | 3.8 s | 0.87 s | `3.2e-14` |
+| 5,000 | 6.7 s | 1.2 s | `3.3e-11` |
+| 20,000 | not run | 1.9 s | |
+| 100,000 | not run | 6.8 s | |
 
 ## Low-level API
 

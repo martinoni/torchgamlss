@@ -10,9 +10,20 @@ from typing import TYPE_CHECKING, Literal
 import torch
 from torch import Tensor
 
+from torchgamlss.discretization import DiscretizedDesign
+from torchgamlss.fitting import (
+    _parameter_offsets,
+    _structured_predictors,
+    _validate_classical_inputs,
+)
+
 if TYPE_CHECKING:
     from torchgamlss.families import Family
     from torchgamlss.model import GAMLSS
+
+
+# Largest change of any log smoothing parameter in one outer iteration.
+_MAXIMUM_OUTER_STEP = 3.0
 
 
 class _NonFiniteLikelihoodError(RuntimeError):
@@ -21,7 +32,14 @@ class _NonFiniteLikelihoodError(RuntimeError):
 
 @dataclass(frozen=True)
 class LAMLControl:
-    """Numerical controls for the experimental nested LAML optimizer."""
+    """Numerical controls for the experimental nested LAML optimizer.
+
+    ``discretize=True`` makes whole-model fits assemble coefficient Hessians
+    from observation-level predictor derivatives and structured crossproducts.
+    The criterion and its outer derivatives are unchanged. ``max_values``
+    also rounds smooth covariates to that many grid points, which is an
+    approximation; linear columns are never rounded.
+    """
 
     inner_max_iterations: int = 100
     outer_max_iterations: int = 30
@@ -38,6 +56,8 @@ class LAMLControl:
     ] = "implicit"
     log_smoothing_parameter_bounds: tuple[float, float] = (-20.0, 20.0)
     max_line_search_steps: int = 25
+    discretize: bool = False
+    max_values: int | None = None
 
     def __post_init__(self) -> None:
         if self.inner_max_iterations < 1:
@@ -69,6 +89,17 @@ class LAMLControl:
             )
         if self.max_line_search_steps < 1:
             raise ValueError("max_line_search_steps must be at least 1")
+        if not isinstance(self.discretize, bool):
+            raise ValueError("discretize must be a boolean")
+        if self.max_values is not None:
+            if not self.discretize:
+                raise ValueError("max_values requires discretize=True")
+            if (
+                isinstance(self.max_values, bool)
+                or not isinstance(self.max_values, int)
+                or self.max_values < 2
+            ):
+                raise ValueError("max_values must be an integer of at least 2")
         if self.outer_derivative_method not in {
             "implicit",
             "finite_difference",
@@ -295,7 +326,70 @@ class _NormalProfileEvaluator:
         self.mu_count = mu_design.shape[1]
         self.free_indices = tuple(index for index, free in enumerate(estimated) if free)
         self.fixed_log_parameters = initial_smoothing_parameters.log()
+        self._prepare_penalty_range()
         self.cache: dict[tuple[float, ...], _ProfileEvaluation] = {}
+
+    def _prepare_penalty_range(self) -> None:
+        """Fix the combined penalty range, which no positive lambda changes.
+
+        Deciding the rank again at every lambda from a numerical threshold
+        makes the criterion jump when the lambdas differ by many orders of
+        magnitude.
+        """
+        roots = []
+        normalized = torch.zeros_like(self.transform.mT @ self.transform)
+        for penalty in self.penalty_matrices:
+            component = _symmetrize(self.transform.mT @ penalty @ self.transform)
+            eigenvalues, eigenvectors = torch.linalg.eigh(component)
+            retained = eigenvalues > _matrix_tolerance(component)
+            roots.append(
+                eigenvalues[retained].sqrt().unsqueeze(1)
+                * eigenvectors[:, retained].mT
+            )
+            scale = component.abs().max()
+            if float(scale) > 0:
+                normalized = normalized + component / scale
+        eigenvalues, eigenvectors = torch.linalg.eigh(_symmetrize(normalized))
+        self.penalty_range = eigenvectors[
+            :, eigenvalues > _matrix_tolerance(normalized)
+        ]
+        self.projected_penalty_roots = tuple(
+            root @ self.penalty_range for root in roots
+        )
+
+    def _penalty_geometry(
+        self,
+        smoothing_parameters: Tensor,
+    ) -> tuple[Tensor, Tensor]:
+        """Return the generalized log determinant and penalty pseudoinverse.
+
+        Singular values of the stacked, scaled roots keep full precision for
+        lambda ratios whose square root is representable, whereas eigenvalues
+        of the summed penalty lose the smaller terms.
+        """
+        if self.penalty_range.shape[1] == 0:
+            return (
+                smoothing_parameters.new_zeros(()),
+                torch.zeros_like(self.transform.mT @ self.transform),
+            )
+        stacked = torch.cat(
+            [
+                smoothing_parameter.sqrt() * root
+                for smoothing_parameter, root in zip(
+                    smoothing_parameters,
+                    self.projected_penalty_roots,
+                    strict=True,
+                )
+            ]
+        )
+        _, singular_values, right_vectors = torch.linalg.svd(
+            stacked,
+            full_matrices=False,
+        )
+        inverse_root = (
+            self.penalty_range @ right_vectors.mT
+        ) / singular_values
+        return 2.0 * singular_values.log().sum(), inverse_root @ inverse_root.mT
 
     def full_log_parameters(self, free_log_parameters: Tensor) -> Tensor:
         full = self.fixed_log_parameters.clone()
@@ -348,14 +442,8 @@ class _NormalProfileEvaluator:
         )
         coefficient_value = coefficients.detach().requires_grad_(True)
 
-        def likelihood_objective(value: Tensor) -> Tensor:
-            return self._negative_log_likelihood(value)
-
-        negative_log_likelihood = likelihood_objective(coefficient_value)
-        observed_information = torch.autograd.functional.hessian(
-            likelihood_objective,
-            coefficient_value,
-        )
+        negative_log_likelihood = self._negative_log_likelihood(coefficient_value)
+        observed_information = self._observed_information(coefficient_value)
         observed_information = _symmetrize(observed_information).detach()
         penalized_information = _symmetrize(observed_information + reduced_penalty)
         information_eigenvalues = torch.linalg.eigvalsh(penalized_information)
@@ -363,10 +451,8 @@ class _NormalProfileEvaluator:
         if float(information_eigenvalues.detach().min()) <= information_tolerance:
             raise RuntimeError("inner penalized information is not positive definite")
         log_determinant_information = information_eigenvalues.log().sum()
-        (
-            log_determinant_penalty,
-            combined_rank,
-        ) = _generalized_log_determinant(reduced_penalty)
+        log_determinant_penalty, _ = self._penalty_geometry(smoothing_parameters)
+        combined_rank = self.penalty_range.shape[1]
         unpenalized_dimension = reduced_penalty.shape[0] - combined_rank
 
         penalty_value = 0.5 * (
@@ -446,18 +532,103 @@ class _NormalProfileEvaluator:
         )
         return self.cache[nearest_key].reduced_coefficients
 
-    def _negative_log_likelihood(self, reduced_coefficients: Tensor) -> Tensor:
-        full_coefficients = self.transform @ reduced_coefficients
-        mu_coefficients = full_coefficients[: self.mu_count]
-        sigma_coefficients = full_coefficients[self.mu_count :]
-        eta_mu = self.mu_design @ mu_coefficients + self.mu_offset
-        eta_sigma = self.sigma_design @ sigma_coefficients + self.sigma_offset
+    def _predictor_blocks(
+        self,
+    ) -> tuple[tuple[Tensor | DiscretizedDesign, slice, Tensor], ...]:
+        """Return design, coefficient slice, and offset for each predictor."""
+        end = self.mu_count + self.sigma_design.shape[1]
+        return (
+            (self.mu_design, slice(0, self.mu_count), self.mu_offset),
+            (self.sigma_design, slice(self.mu_count, end), self.sigma_offset),
+        )
+
+    def _predictor_loss(self, predictors: Sequence[Tensor]) -> Tensor:
+        """Return the weighted loss as a function of the linear predictors."""
+        eta_mu, eta_sigma = predictors
         sigma = self.sigma_floor + eta_sigma.exp()
         standardized = (self.response - eta_mu) / sigma
         losses = (
             sigma.log() + 0.5 * standardized.square() + 0.5 * math.log(2.0 * math.pi)
         )
         return (self.weights * losses).sum()
+
+    def _linear_predictors(self, reduced_coefficients: Tensor) -> tuple[Tensor, ...]:
+        full_coefficients = self.transform @ reduced_coefficients
+        return tuple(
+            design @ full_coefficients[block] + offset
+            for design, block, offset in self._predictor_blocks()
+        )
+
+    def _negative_log_likelihood(self, reduced_coefficients: Tensor) -> Tensor:
+        return self._predictor_loss(self._linear_predictors(reduced_coefficients))
+
+    def _observed_information(
+        self,
+        reduced_coefficients: Tensor,
+        *,
+        create_graph: bool = False,
+    ) -> Tensor:
+        """Return the coefficient Hessian of the negative log-likelihood.
+
+        Observations are independent given the predictors, so the Hessian is
+        ``sum_ab X_a.T diag(d2 loss / d eta_a d eta_b) X_b``. Structured
+        designs use this form, which needs one backward pass per predictor
+        instead of one per coefficient.
+        """
+        blocks = self._predictor_blocks()
+        if not isinstance(blocks[0][0], DiscretizedDesign):
+            return torch.autograd.functional.hessian(
+                self._negative_log_likelihood,
+                reduced_coefficients,
+                create_graph=create_graph,
+            )
+        with torch.enable_grad():
+            predictors = self._linear_predictors(reduced_coefficients)
+            if not create_graph:
+                predictors = tuple(
+                    value.detach().requires_grad_(True) for value in predictors
+                )
+            first = torch.autograd.grad(
+                self._predictor_loss(predictors),
+                predictors,
+                create_graph=True,
+                allow_unused=True,
+            )
+            count = len(blocks)
+            rows: list[list[Tensor]] = [[] for _ in blocks]
+            for left in range(count):
+                second: tuple[Tensor | None, ...] = (None,) * (count - left)
+                score = first[left]
+                if score is not None and score.requires_grad:
+                    second = torch.autograd.grad(
+                        score.sum(),
+                        predictors[left:],
+                        create_graph=create_graph,
+                        retain_graph=True,
+                        allow_unused=True,
+                    )
+                left_design = blocks[left][0]
+                assert isinstance(left_design, DiscretizedDesign)
+                rows[left] = [rows[other][left].mT for other in range(left)]
+                for right, curvature in enumerate(second, start=left):
+                    right_design = blocks[right][0]
+                    if curvature is not None and not bool(
+                        torch.isfinite(curvature).all().detach()
+                    ):
+                        # The outer line search retries on RuntimeError.
+                        raise RuntimeError("likelihood curvature is not finite")
+                    if curvature is None:
+                        value = self.response.new_zeros(
+                            (left_design.shape[1], right_design.shape[1])
+                        )
+                    elif left == right:
+                        value = left_design.gram(curvature)
+                    else:
+                        assert isinstance(right_design, DiscretizedDesign)
+                        value = left_design.cross_gram(right_design, curvature)
+                    rows[left].append(value)
+            full = torch.cat([torch.cat(row, dim=1) for row in rows])
+            return self.transform.mT @ full @ self.transform
 
     def _fit_inner(
         self,
@@ -490,7 +661,7 @@ class _NormalProfileEvaluator:
                 converged = True
                 break
 
-            hessian = torch.autograd.functional.hessian(objective, current)
+            hessian = self._observed_information(current) + reduced_penalty
             hessian = _symmetrize(hessian).detach()
             if not bool(torch.isfinite(hessian).all().detach()):
                 raise RuntimeError("inner penalized Hessian is not finite")
@@ -610,6 +781,7 @@ class _GAMLSSProfileEvaluator(_NormalProfileEvaluator):
         self.control = control
         self.free_indices = tuple(index for index, free in enumerate(estimated) if free)
         self.fixed_log_parameters = initial_smoothing_parameters.log()
+        self._prepare_penalty_range()
         self.cache: dict[
             tuple[float, ...],
             _GAMLSSProfileEvaluation,
@@ -655,10 +827,7 @@ class _GAMLSSProfileEvaluator(_NormalProfileEvaluator):
         )
         coefficient_value = coefficients.detach().requires_grad_(True)
         negative_log_likelihood = self._negative_log_likelihood(coefficient_value)
-        observed_information = torch.autograd.functional.hessian(
-            self._negative_log_likelihood,
-            coefficient_value,
-        )
+        observed_information = self._observed_information(coefficient_value)
         observed_information = _symmetrize(observed_information).detach()
         penalized_information = _symmetrize(observed_information + reduced_penalty)
         information_eigenvalues = torch.linalg.eigvalsh(penalized_information)
@@ -666,10 +835,8 @@ class _GAMLSSProfileEvaluator(_NormalProfileEvaluator):
         if float(information_eigenvalues.detach().min()) <= information_tolerance:
             raise RuntimeError("inner penalized information is not positive definite")
         log_determinant_information = information_eigenvalues.log().sum()
-        (
-            log_determinant_penalty,
-            combined_rank,
-        ) = _generalized_log_determinant(reduced_penalty)
+        log_determinant_penalty, _ = self._penalty_geometry(smoothing_parameters)
+        combined_rank = self.penalty_range.shape[1]
         unpenalized_dimension = reduced_penalty.shape[0] - combined_rank
 
         penalty_value = 0.5 * (
@@ -745,20 +912,22 @@ class _GAMLSSProfileEvaluator(_NormalProfileEvaluator):
         self.cache[key] = profile
         return profile
 
-    def _negative_log_likelihood(
+    def _predictor_blocks(
         self,
-        reduced_coefficients: Tensor,
-    ) -> Tensor:
-        full_coefficients = self.transform @ reduced_coefficients
-        predictors = {
-            parameter: (
-                self.design_matrices[parameter]
-                @ full_coefficients[self.coefficient_slices[parameter]]
-                + self.offsets[parameter]
+    ) -> tuple[tuple[Tensor | DiscretizedDesign, slice, Tensor], ...]:
+        return tuple(
+            (
+                self.design_matrices[parameter],
+                self.coefficient_slices[parameter],
+                self.offsets[parameter],
             )
             for parameter in self.family.parameter_names
-        }
-        parameters = self.family.parameters_from_predictors(predictors)
+        )
+
+    def _predictor_loss(self, predictors: Sequence[Tensor]) -> Tensor:
+        parameters = self.family.parameters_from_predictors(
+            dict(zip(self.family.parameter_names, predictors, strict=True))
+        )
         log_probabilities = self.family.log_prob(self.response, parameters)
         if log_probabilities.shape != self.response.shape:
             raise RuntimeError(
@@ -1253,18 +1422,51 @@ def fit_gamlss_model_laml(
         raise ValueError("whole-model LAML requires at least one smooth term")
 
     model.family.validate_response(response, context="LAML")
-    contributions = model.term_contributions(
-        design_matrices,
-        offsets,
-        smooth_covariates=smooth_covariates,
-    )
+    control = control or LAMLControl()
+    if control.discretize:
+        _validate_classical_inputs(
+            model,
+            response,
+            design_matrices,
+            smooth_covariates,
+            algorithm="LAML",
+            evaluate_predictors=False,
+        )
+        observation_offsets = _parameter_offsets(model, response, offsets)
+        structured = _structured_predictors(
+            model,
+            design_matrices,
+            smooth_covariates,
+            control.max_values,
+            include_linear=True,
+        )
+    else:
+        contributions = model.term_contributions(
+            design_matrices,
+            offsets,
+            smooth_covariates=smooth_covariates,
+        )
+        observation_offsets = {
+            parameter: contributions[parameter].offset
+            for parameter in model.family.parameter_names
+        }
+        structured = {}
     observation_weights = model._validated_weights(response, weights)
 
-    parameter_designs: dict[str, Tensor] = {}
+    parameter_designs: dict[str, Tensor | DiscretizedDesign] = {}
     local_linear_slices: dict[str, slice] = {}
     local_smooth_slices: dict[tuple[str, str], slice] = {}
     parameter_penalties: dict[str, Tensor] = {}
     for parameter in model.family.parameter_names:
+        if parameter in structured:
+            predictor = structured[parameter]
+            count = predictor.design.shape[1]
+            local_linear_slices[parameter] = predictor.linear_slice
+            for term_name, block in predictor.smooth_slices.items():
+                local_smooth_slices[(parameter, term_name)] = block
+            parameter_designs[parameter] = predictor.design
+            parameter_penalties[parameter] = response.new_zeros((count, count))
+            continue
         linear_design = design_matrices[parameter]
         local_linear_slices[parameter] = slice(0, linear_design.shape[1])
         components = [linear_design]
@@ -1356,17 +1558,26 @@ def fit_gamlss_model_laml(
                 smoothing_labels.append((parameter, term_name, penalty_index))
                 penalty_cursor += 1
 
-            explicit = term.constraints(smooth_covariates[parameter][term_name])
+            explicit = (
+                structured[parameter].constraints[term_name]
+                if parameter in structured
+                else term.constraints(smooth_covariates[parameter][term_name])
+            )
             if explicit.shape[0]:
                 embedded = response.new_zeros((explicit.shape[0], coefficient_count))
                 embedded[:, global_slice] = explicit
                 constraint_rows.append(embedded)
 
-        weighted_design = parameter_designs[parameter] * (
-            observation_weights.sqrt().unsqueeze(-1)
-        )
+        parameter_design = parameter_designs[parameter]
+        if isinstance(parameter_design, DiscretizedDesign):
+            weighted_gram = parameter_design.gram(observation_weights)
+        else:
+            weighted_design = parameter_design * (
+                observation_weights.sqrt().unsqueeze(-1)
+            )
+            weighted_gram = weighted_design.mT @ weighted_design
         identifiability_system = _symmetrize(
-            weighted_design.mT @ weighted_design + parameter_penalties[parameter]
+            weighted_gram + parameter_penalties[parameter]
         )
         unidentified = _null_directions(identifiability_system)
         if unidentified.shape[1]:
@@ -1397,8 +1608,8 @@ def fit_gamlss_model_laml(
             smoothing_parameters,
             estimate_smoothing=estimated,
             weights=observation_weights,
-            mu_offset=contributions["mu"].offset,
-            sigma_offset=contributions["sigma"].offset,
+            mu_offset=observation_offsets["mu"],
+            sigma_offset=observation_offsets["sigma"],
             constraints=constraints,
             initial_coefficients=initial_coefficients,
             control=control,
@@ -1412,10 +1623,7 @@ def fit_gamlss_model_laml(
             smoothing_parameters,
             estimate_smoothing=estimated,
             weights=observation_weights,
-            offsets={
-                parameter: contributions[parameter].offset
-                for parameter in model.family.parameter_names
-            },
+            offsets=observation_offsets,
             constraints=constraints,
             initial_coefficients=initial_coefficients,
             control=control,
@@ -1544,6 +1752,11 @@ def _optimize_profile(
                     dtype=response.dtype,
                     device=response.device,
                 )
+            # The first directions are unscaled gradients. A long step would
+            # clamp lambdas to their bounds, where the criterion is flat.
+            longest = float(direction.abs().max())
+            if longest > _MAXIMUM_OUTER_STEP:
+                direction = direction * (_MAXIMUM_OUTER_STEP / longest)
             accepted = False
             scale = 1.0
             trial_log_parameters = free_log_parameters
@@ -1775,11 +1988,10 @@ def _implicit_profile_gradient(
     coefficients = central.reduced_coefficients.detach()
     penalized_information = central.penalized_information.detach()
     information_inverse = torch.linalg.inv(penalized_information)
-    penalty_inverse = _symmetric_pseudoinverse(central.reduced_combined_penalty)
+    _, penalty_inverse = evaluator._penalty_geometry(smoothing_parameters)
 
     differentiable_coefficients = coefficients.requires_grad_(True)
-    observed_information = torch.autograd.functional.hessian(
-        evaluator._negative_log_likelihood,
+    observed_information = evaluator._observed_information(
         differentiable_coefficients,
         create_graph=True,
     )
@@ -1907,15 +2119,6 @@ def _implicit_profile_hessian(
             second_sensitivity[:, left, right] = value
             second_sensitivity[:, right, left] = value
 
-    penalty_eigenvalues, penalty_eigenvectors = torch.linalg.eigh(
-        central.reduced_combined_penalty
-    )
-    # Positive lambdas keep the combined penalty range fixed locally. Restricting
-    # to this detached basis makes the generalized log determinant differentiable.
-    penalty_range = penalty_eigenvectors[
-        :, penalty_eigenvalues > _matrix_tolerance(central.reduced_combined_penalty)
-    ].detach()
-
     def partial_profile_objective(value: Tensor) -> Tensor:
         trial_coefficients = value[:coefficient_count]
         trial_log_parameters = value[coefficient_count:]
@@ -1935,34 +2138,19 @@ def _implicit_profile_hessian(
             )
         )
         negative_log_likelihood = evaluator._negative_log_likelihood(trial_coefficients)
-        observed_information = torch.autograd.functional.hessian(
-            evaluator._negative_log_likelihood,
+        observed_information = evaluator._observed_information(
             trial_coefficients,
             create_graph=True,
         )
         trial_information = _symmetrize(observed_information + trial_penalty)
-        penalty_log_determinant = trial_coefficients.new_zeros(())
-        if penalty_range.shape[1] > 0:
-            penalty_log_determinant = torch.linalg.slogdet(
-                penalty_range.mT @ trial_penalty @ penalty_range
-            ).logabsdet
         information_log_determinant = torch.linalg.slogdet(trial_information).logabsdet
         return (
             negative_log_likelihood
             + 0.5 * trial_coefficients @ trial_penalty @ trial_coefficients
-            - 0.5 * penalty_log_determinant
             + 0.5 * information_log_determinant
         )
 
     joint_point = torch.cat((coefficients, log_parameters.detach()))
-    partial_gradient = torch.autograd.functional.jacobian(
-        partial_profile_objective,
-        joint_point,
-    )
-    partial_hessian = torch.autograd.functional.hessian(
-        partial_profile_objective,
-        joint_point,
-    )
     joint_sensitivity = torch.cat(
         (
             coefficient_sensitivity,
@@ -1975,8 +2163,38 @@ def _implicit_profile_hessian(
         dim=0,
     )
     # For z(rho) = (beta_hat(rho), rho), apply
-    # d2 V / d rho2 = z' V_zz z + V_beta beta_jk.
-    hessian = joint_sensitivity.mT @ partial_hessian @ joint_sensitivity
+    # d2 V / d rho2 = z' V_zz z + V_beta beta_jk. Only the directions z are
+    # needed, so V_zz is applied to them instead of being formed.
+    joint_point = joint_point.requires_grad_(True)
+    differentiable_gradient = torch.autograd.grad(
+        partial_profile_objective(joint_point),
+        joint_point,
+        create_graph=True,
+    )[0]
+    partial_gradient = differentiable_gradient.detach()
+    curvature_products = torch.stack(
+        [
+            torch.autograd.grad(
+                differentiable_gradient @ direction,
+                joint_point,
+                retain_graph=True,
+            )[0]
+            for direction in joint_sensitivity.unbind(dim=1)
+        ],
+        dim=1,
+    )
+    hessian = joint_sensitivity.mT @ curvature_products
+    # The penalty log determinant depends on rho alone:
+    # d2 log|S|_+ = 1[j=k] tr(S^- D_j) - tr(S^- D_j S^- D_k).
+    _, penalty_inverse = evaluator._penalty_geometry(smoothing_parameters)
+    projected = [penalty_inverse @ component for component in free_components]
+    penalty_curvature = torch.stack(
+        [
+            torch.stack([-(left * right.mT).sum() for right in projected])
+            for left in projected
+        ]
+    ) + torch.diag(torch.stack([value.trace() for value in projected]))
+    hessian = hessian - 0.5 * penalty_curvature
     hessian = hessian + torch.einsum(
         "a,ajk->jk",
         partial_gradient[:coefficient_count],
@@ -2136,7 +2354,7 @@ def _validate_family_inputs(
             raise ValueError(
                 f"{parameter!r} design must match the response dtype and device"
             )
-        if not torch.isfinite(design).all():
+        if isinstance(design, Tensor) and not torch.isfinite(design).all():
             raise ValueError(f"{parameter!r} design must be finite")
     if not any(
         design_matrices[parameter].shape[1] > 0 for parameter in family.parameter_names
@@ -2169,7 +2387,7 @@ def _validate_inputs(
             )
         if design.dtype != response.dtype or design.device != response.device:
             raise ValueError(f"{name} must match the response dtype and device")
-        if not torch.isfinite(design).all():
+        if isinstance(design, Tensor) and not torch.isfinite(design).all():
             raise ValueError(f"{name} must be finite")
     if not math.isfinite(sigma_floor) or sigma_floor < 0:
         raise ValueError("sigma_floor must be finite and non-negative")
@@ -2355,7 +2573,7 @@ def _initial_coefficients(
             raise ValueError("initial_coefficients must be finite")
         full = initial_coefficients
     else:
-        mu_coefficients = torch.linalg.pinv(mu_design) @ (response - mu_offset)
+        mu_coefficients = _least_squares_start(mu_design, response - mu_offset)
         residual = response - mu_offset - mu_design @ mu_coefficients
         residual_scale = max(
             float(residual.std(correction=1)),
@@ -2363,7 +2581,7 @@ def _initial_coefficients(
         )
         adjusted = (residual.abs() - sigma_floor).clamp_min(residual_scale * 1e-3)
         sigma_target = adjusted.log() - sigma_offset
-        sigma_coefficients = torch.linalg.pinv(sigma_design) @ sigma_target
+        sigma_coefficients = _least_squares_start(sigma_design, sigma_target)
         full = torch.cat((mu_coefficients, sigma_coefficients))
     return transform.mT @ full
 
@@ -2404,21 +2622,21 @@ def _initial_family_coefficients(
                 family.links[parameter](initial_parameters[parameter])
                 - offsets[parameter]
             )
-            full[coefficient_slice] = (
-                torch.linalg.pinv(design_matrices[parameter]) @ target
+            full[coefficient_slice] = _least_squares_start(
+                design_matrices[parameter],
+                target,
             )
     return transform.mT @ full
 
 
-def _generalized_log_determinant(matrix: Tensor) -> tuple[Tensor, int]:
-    eigenvalues = torch.linalg.eigvalsh(_symmetrize(matrix))
-    tolerance = _matrix_tolerance(matrix)
-    if float(eigenvalues.min()) < -tolerance:
-        raise RuntimeError("combined penalty is not positive semidefinite")
-    retained = eigenvalues[eigenvalues > tolerance]
-    if retained.numel() == 0:
-        return matrix.new_zeros(()), 0
-    return retained.log().sum(), retained.numel()
+def _least_squares_start(
+    design: Tensor | DiscretizedDesign,
+    target: Tensor,
+) -> Tensor:
+    if isinstance(design, DiscretizedDesign):
+        gram = design.gram(torch.ones_like(target))
+        return _symmetric_pseudoinverse(gram) @ design.crossproduct(target)
+    return torch.linalg.pinv(design) @ target
 
 
 def _symmetric_pseudoinverse(matrix: Tensor) -> Tensor:
