@@ -136,6 +136,9 @@ The current implementation contains:
 - joint full-Hessian covariance, standard errors, Wald tests, and confidence
   intervals for parametric models and conditional linear-coefficient inference
   with fitted smooth contributions held fixed;
+- coefficient covariance after LAML that includes smoothing-parameter
+  uncertainty through `laml_covariance()`, following `mgcv`'s unconditional
+  covariance;
 - R-compatible pointwise standard errors, full within-curve covariance, and
   simulation-based simultaneous confidence bands for fitted P-spline
   contributions, conditional on their smoothing parameters;
@@ -276,6 +279,8 @@ Rscript tools/generate_mgcv_tensor_reference.R
 Rscript tools/generate_mgcv_tensor_reference.R --check
 Rscript tools/generate_mgcv_laml_reference.R
 Rscript tools/generate_mgcv_laml_reference.R --check
+Rscript tools/generate_mgcv_unconditional_reference.R
+Rscript tools/generate_mgcv_unconditional_reference.R --check
 Rscript tools/generate_mgcv_gp_reference.R
 Rscript tools/generate_mgcv_gp_reference.R --check
 Rscript tools/generate_mixture_references.R

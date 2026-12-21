@@ -223,7 +223,9 @@ next-session handoff are recorded in [`PROJECT_STATE.md`](PROJECT_STATE.md).
 - [x] Opt-in discretized whole-model LAML with unchanged criterion and exact
   outer derivatives
 - [ ] Discretized CG fitting and CUDA benchmarks
-- [ ] Unconditional covariance including log-smoothing-parameter uncertainty
+- [x] Unconditional coefficient covariance after LAML, including
+  log-smoothing-parameter uncertainty, with `mgcv` parity fixtures
+- [ ] Unconditional smooth-curve bands and information criteria
 - [ ] Basis-dimension, concurvity, rank, and conditioning diagnostics
 - [ ] Cross-validation and rolling-origin model validation
 - [ ] Expanded diagnostic and plotting compatibility with the GAMLSS ecosystem

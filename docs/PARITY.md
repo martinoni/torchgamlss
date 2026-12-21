@@ -745,6 +745,8 @@ Rscript tools/generate_mgcv_tensor_reference.R
 Rscript tools/generate_mgcv_tensor_reference.R --check
 Rscript tools/generate_mgcv_laml_reference.R
 Rscript tools/generate_mgcv_laml_reference.R --check
+Rscript tools/generate_mgcv_unconditional_reference.R
+Rscript tools/generate_mgcv_unconditional_reference.R --check
 Rscript tools/generate_mgcv_gp_reference.R
 Rscript tools/generate_mgcv_gp_reference.R --check
 Rscript tools/generate_mixture_references.R

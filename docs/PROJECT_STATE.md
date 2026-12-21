@@ -979,6 +979,18 @@ coordinates while keeping GIS dependencies outside the numerical core.
   tends to infinity, the iteration limit can be reached although the fitted
   curves have settled.
 
+### Phase 12AG — smoothing-parameter uncertainty implemented locally
+
+- `laml_covariance()` returns the conditional covariance, `J V_rho J'`, the
+  second-order Cholesky correction, `J`, and `V_rho`, following
+  `mgcv::gam.fit5.post.proc()` and `Vb.corr()`;
+- `tools/generate_mgcv_unconditional_reference.R` stores only basis-invariant
+  quantities: linear-predictor standard errors, log lambdas, and the outer
+  Hessian diagonal;
+- `J` agrees with central differences of refits at perturbed lambdas;
+- bands, joint inference, and information criteria still use the conditional
+  covariance.
+
 ### Later slices
 
 1. discretized CG and CUDA benchmarks;
@@ -1014,7 +1026,7 @@ whose internal representation is already available.
 
 ## Resume point
 
-The next technical slice should propagate smoothing-parameter uncertainty
-from the outer LAML Hessian into coefficient covariance. Rebase onto
+The next technical slice should use `laml_covariance()` in smooth-curve and
+joint bands and add a smoothing-uncertainty-aware AIC. Rebase onto
 `main` only after stacked dependencies merge. Do not merge any existing draft
 PR without explicit user authorization.

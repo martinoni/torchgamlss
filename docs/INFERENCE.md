@@ -73,6 +73,41 @@ smoothing-parameter uncertainty. This is the same limitation for which R
 `gamlss` warns that standard errors of linear terms may not be appropriate
 when additive terms are present.
 
+## Smoothing-parameter uncertainty after LAML
+
+After a whole-model LAML fit, `laml_covariance()` returns the coefficient
+covariance with and without the uncertainty of the estimated smoothing
+parameters, following `mgcv::vcov(..., unconditional = TRUE)`:
+
+```python
+from torchgamlss import laml_covariance
+
+fit = model.fit_laml_data(data)
+covariance = laml_covariance(fit)
+covariance.bayesian        # (H + S)^-1, conditional on lambda
+covariance.unconditional   # adds J V_rho J' and a second-order term
+```
+
+`coefficient_sensitivity` is `J = d beta / d log lambda`, obtained from
+`(H + S) J_j = -lambda_j S_j beta`, and `smoothing_parameter_covariance` is the
+pseudoinverse of the outer LAML Hessian. The second-order term propagates the
+derivative of the Cholesky factor of `H + S`, as in Wood, Pya and Saefken
+(2016). Rows and columns follow `fit.coefficients`, laid out by
+`fit.linear_coefficient_slices` and `fit.smooth_coefficient_slices`.
+
+Against `mgcv` 1.9 for a `gaulss` model with `tp()` and `gp()` smooths in
+`mu`, conditional standard errors of both linear predictors agree within
+`4e-6` relative and unconditional ones within `4e-7` for `sigma` and `1.4e-4`
+for `mu`. The first-order term does not depend on how coefficients are
+parameterized; the second-order term depends on the Cholesky factor and
+therefore on the basis, which differs between the packages.
+
+Smoothing parameters that tend to infinity, such as a smooth that collapses
+to its linear part, have a flat criterion. Their variance is large and the
+point where optimization stops is arbitrary, so the corrections are only
+approximate for them. The smooth-curve and joint-band functions below do not
+use these covariances yet.
+
 ## Smooth-curve uncertainty
 
 `smooth_inference_data()` returns full within-curve covariance, pointwise
