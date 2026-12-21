@@ -508,7 +508,10 @@ if (check_only) {
     if (is.numeric(actual[[column]]) && is.numeric(expected[[column]])) {
       present <- !is.na(actual[[column]])
       difference <- abs(actual[[column]][present] - expected[[column]][present])
-      allowed <- 1e-7 * (1 + abs(expected[[column]][present]))
+      # gamlss.tr computes scores with numeric.deriv(), whose result moves
+      # by about 1e-6 across R builds; the Python tests allow 2e-5.
+      relative <- if (startsWith(column, "dld")) 2e-5 else 1e-7
+      allowed <- relative * (1 + abs(expected[[column]][present]))
       if (any(difference > allowed)) {
         stop("Truncated numeric parity differs for ", column)
       }
