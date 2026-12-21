@@ -225,6 +225,17 @@ check_reference <- function(actual_data, path, label) {
       if (any(difference > allowed)) {
         stop(label, " numeric parity differs for ", column)
       }
+    } else if (grepl("_version$", column)) {
+      # Package versions are provenance; the numeric checks decide parity.
+      if (!identical(actual[[column]], expected[[column]])) {
+        warning(
+          "Reference package version differs for ", column, ": generated ",
+          paste(unique(actual[[column]]), collapse = ", "),
+          ", reference ",
+          paste(unique(expected[[column]]), collapse = ", "),
+          call. = FALSE
+        )
+      }
     } else if (!identical(actual[[column]], expected[[column]])) {
       stop(label, " reference values differ for ", column)
     }
