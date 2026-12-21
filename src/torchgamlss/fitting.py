@@ -10,8 +10,17 @@ from typing import TYPE_CHECKING, Any
 import torch
 from torch import Tensor
 
+from torchgamlss.discretization import (
+    DiscretizedCovariate,
+    DiscretizedDesign,
+    DiscretizedTerm,
+)
 from torchgamlss.penalties import solve_penalized_least_squares
-from torchgamlss.smooths import SmoothTerm
+from torchgamlss.smooths import (
+    ShrinkagePSpline,
+    SmoothTerm,
+    TensorProductSmooth,
+)
 
 if TYPE_CHECKING:
     from torchgamlss.model import GAMLSS
@@ -101,7 +110,13 @@ class CGFitResult:
 
 @dataclass(frozen=True)
 class RSControl:
-    """Controls for the Rigby-Stasinopoulos fitting algorithm."""
+    """Controls for the Rigby-Stasinopoulos fitting algorithm.
+
+    ``discretize=True`` runs the same backfitting iterations on structured
+    crossproducts of distinct smooth-covariate values. ``max_values`` also
+    rounds each smooth covariate with more distinct values to that many grid
+    points, which is an approximation; linear columns are never rounded.
+    """
 
     outer_tolerance: float = 1e-3
     max_outer_iterations: int = 20
@@ -118,6 +133,8 @@ class RSControl:
     step: float = 1.0
     autostep: bool = True
     deviance_tolerance: float = float("inf")
+    discretize: bool = False
+    max_values: int | None = None
 
     def __post_init__(self) -> None:
         if (
@@ -142,6 +159,17 @@ class RSControl:
             raise ValueError("RS step must be in the interval (0, 1]")
         if self.deviance_tolerance < 0:
             raise ValueError("deviance_tolerance must be non-negative")
+        if not isinstance(self.discretize, bool):
+            raise ValueError("discretize must be a boolean")
+        if self.max_values is not None:
+            if not self.discretize:
+                raise ValueError("max_values requires discretize=True")
+            if (
+                isinstance(self.max_values, bool)
+                or not isinstance(self.max_values, int)
+                or self.max_values < 2
+            ):
+                raise ValueError("max_values must be an integer of at least 2")
 
 
 @dataclass(frozen=True)
@@ -558,6 +586,17 @@ def fit_rs(
         design_matrices,
         smooth_covariates,
         algorithm="RS",
+        evaluate_predictors=not control.discretize,
+    )
+    structured = (
+        _structured_predictors(
+            model,
+            design_matrices,
+            smooth_covariates or {},
+            control.max_values,
+        )
+        if control.discretize
+        else {}
     )
     case_weights = model._validated_weights(response, weights)
     parameter_offsets = _parameter_offsets(model, response, offsets)
@@ -617,6 +656,7 @@ def fit_rs(
                     smooth_coefficients[parameter],
                     smoothing_parameters[parameter],
                     control,
+                    structured.get(parameter),
                 )
                 coefficients[parameter] = parameter_fit.coefficient
                 smooth_coefficients[parameter] = parameter_fit.smooth_coefficients
@@ -697,7 +737,22 @@ def _fit_parameter(
     initial_smooth_coefficients: Mapping[str, Tensor],
     initial_smoothing_parameters: Mapping[str, SmoothingParameterValue],
     control: RSControl,
+    structured: _StructuredPredictor | None = None,
 ) -> _ParameterFitResult:
+    def predict(
+        linear: Tensor,
+        smooth: Mapping[str, Tensor],
+    ) -> Tensor:
+        if structured is not None:
+            return structured.predict(linear, smooth)
+        return _additive_predictor(
+            design_matrix,
+            linear,
+            smooth_terms,
+            smooth_covariates,
+            smooth,
+        )
+
     link = model.family.links[parameter]
     eta = link(parameters[parameter])
     linear_predictor = eta - offset
@@ -719,7 +774,17 @@ def _fit_parameter(
         )
         working_response = working_response - offset
         combined_weights = working_weights * case_weights
-        if smooth_terms:
+        if structured is not None:
+            additive_fit = _structured_additive_fit(
+                structured,
+                working_response,
+                combined_weights,
+                smooth_terms,
+                smooth_coefficients,
+                smoothing_parameters,
+                control,
+            )
+        elif smooth_terms:
             additive_fit = _additive_fit(
                 design_matrix,
                 working_response,
@@ -730,6 +795,7 @@ def _fit_parameter(
                 smoothing_parameters,
                 control,
             )
+        if smooth_terms:
             raw_coefficient = additive_fit.linear_coefficient
             raw_smooth_coefficients = additive_fit.smooth_coefficients
             smooth_edf = additive_fit.smooth_edf
@@ -758,13 +824,7 @@ def _fit_parameter(
                 + (1.0 - control.step) * old_smooth_coefficients[name]
                 for name in smooth_terms
             }
-        linear_predictor = _additive_predictor(
-            design_matrix,
-            coefficient,
-            smooth_terms,
-            smooth_covariates,
-            smooth_coefficients,
-        )
+        linear_predictor = predict(coefficient, smooth_coefficients)
         eta = linear_predictor + offset
         fitted_parameter = link.inverse(eta)
         parameters[parameter] = fitted_parameter
@@ -778,13 +838,7 @@ def _fit_parameter(
                     / 2.0
                     for name in smooth_terms
                 }
-                linear_predictor = _additive_predictor(
-                    design_matrix,
-                    coefficient,
-                    smooth_terms,
-                    smooth_covariates,
-                    smooth_coefficients,
-                )
+                linear_predictor = predict(coefficient, smooth_coefficients)
                 eta = linear_predictor + offset
                 fitted_parameter = link.inverse(eta)
                 parameters[parameter] = fitted_parameter
@@ -958,6 +1012,265 @@ def _additive_fit(
     )
 
 
+@dataclass(frozen=True)
+class _StructuredPredictor:
+    """Discretized design of one predictor: linear block first, then smooths."""
+
+    design: DiscretizedDesign
+    linear_slice: slice
+    smooth_slices: dict[str, slice]
+    constraints: dict[str, Tensor]
+
+    def predict(
+        self,
+        linear_coefficient: Tensor,
+        smooth_coefficients: Mapping[str, Tensor],
+    ) -> Tensor:
+        return self.design.matmul(
+            torch.cat(
+                (
+                    linear_coefficient,
+                    *(smooth_coefficients[name] for name in self.smooth_slices),
+                )
+            )
+        )
+
+
+def _structured_predictors(
+    model: GAMLSS,
+    design_matrices: Mapping[str, Tensor],
+    smooth_covariates: Mapping[str, Mapping[str, Tensor]],
+    max_values: int | None,
+) -> dict[str, _StructuredPredictor]:
+    """Index the covariates of every predictor that has smooth terms."""
+    indexed: list[tuple[Tensor, DiscretizedCovariate]] = []
+
+    def index_covariate(values: Tensor) -> tuple[str, DiscretizedCovariate]:
+        # Sharing equal columns keeps the joint aggregation grids small.
+        for position, (known, covariate) in enumerate(indexed):
+            if known.shape == values.shape and torch.equal(known, values):
+                return f"covariate_{position}", covariate
+        covariate = DiscretizedCovariate.from_data(values, max_values=max_values)
+        indexed.append((values, covariate))
+        return f"covariate_{len(indexed) - 1}", covariate
+
+    result = {}
+    for parameter in model.family.parameter_names:
+        smooth_terms = model.smooth_terms[parameter]
+        if not smooth_terms:
+            continue
+        matrix = design_matrices[parameter]
+        rows = torch.arange(matrix.shape[0], device=matrix.device)
+        # Linear columns keep one row per observation and are never rounded.
+        covariates = {
+            "linear": DiscretizedCovariate(
+                values=torch.arange(
+                    matrix.shape[0],
+                    dtype=matrix.dtype,
+                    device=matrix.device,
+                ),
+                index=rows,
+            )
+        }
+        terms = [DiscretizedTerm((("linear", matrix),))]
+        for name, term in smooth_terms.items():
+            values = smooth_covariates[parameter][name]
+            columns = (
+                values.unbind(dim=1)
+                if isinstance(term, TensorProductSmooth)
+                else (values,)
+            )
+            names = []
+            for column in columns:
+                key, covariate = index_covariate(column)
+                covariates[key] = covariate
+                names.append(key)
+            terms.append(DiscretizedTerm.from_smooth(term, names, covariates))
+        design = DiscretizedDesign(covariates, terms)
+        smooth_slices = dict(
+            zip(smooth_terms, design.term_slices[1:], strict=True)
+        )
+        column_sums = design.crossproduct(matrix.new_ones(matrix.shape[0]))
+        constraints = {}
+        for name, term in smooth_terms.items():
+            values = smooth_covariates[parameter][name]
+            probe = term.constraints(values[:1])
+            if probe.shape[0] == 0:
+                constraints[name] = probe
+            elif isinstance(term, (ShrinkagePSpline, TensorProductSmooth)):
+                constraints[name] = column_sums[smooth_slices[name]].unsqueeze(0)
+            else:
+                constraints[name] = term.constraints(values)
+        result[parameter] = _StructuredPredictor(
+            design=design,
+            linear_slice=design.term_slices[0],
+            smooth_slices=smooth_slices,
+            constraints=constraints,
+        )
+    return result
+
+
+def _structured_additive_fit(
+    structured: _StructuredPredictor,
+    response: Tensor,
+    weights: Tensor,
+    smooth_terms: Mapping[str, SmoothTerm],
+    initial_coefficients: Mapping[str, Tensor],
+    initial_smoothing_parameters: Mapping[str, SmoothingParameterValue],
+    control: RSControl,
+) -> _AdditiveFitResult:
+    """Run the ``_additive_fit()`` iterations in coefficient space.
+
+    Every backfitting quantity depends on the observations only through
+    ``X.T W X``, ``X.T W z``, and ``z.T W z``. These are computed once, after
+    which an iteration costs the same for any number of observations.
+    """
+    design = structured.design
+    linear = structured.linear_slice
+    gram = design.gram(weights)
+    moment = design.crossproduct(weights * response)
+    response_norm = (weights * response.square()).sum()
+    weight_sum = weights.sum()
+    observation_count = response.numel()
+    positive_weight_count = int(torch.count_nonzero(weights))
+
+    linear_factor, linear_scale = _scaled_cholesky(gram[linear, linear])
+    roots = {
+        name: _gram_root(gram[block, block])
+        for name, block in structured.smooth_slices.items()
+    }
+    coefficients = torch.zeros_like(moment)
+    for name, block in structured.smooth_slices.items():
+        coefficients[block] = initial_coefficients[name]
+    smoothing_parameters = dict(initial_smoothing_parameters)
+    smoothing_iterations = {name: 0 for name in smooth_terms}
+    effective_degrees_of_freedom: dict[str, float] = {}
+
+    for iteration in range(1, control.max_backfitting_iterations + 1):
+        coefficients[linear] = 0.0
+        partial_moment = moment[linear] - gram[linear] @ coefficients
+        coefficients[linear] = linear_scale * torch.cholesky_solve(
+            (linear_scale * partial_moment).unsqueeze(1),
+            linear_factor,
+        ).squeeze(1)
+        change = moment.new_zeros(())
+
+        for name, term in smooth_terms.items():
+            block = structured.smooth_slices[name]
+            old_coefficient = coefficients[block].clone()
+            coefficients[block] = 0.0
+            partial_moment = moment[block] - gram[block] @ coefficients
+            partial_norm = (
+                response_norm
+                - 2.0 * torch.dot(coefficients, moment)
+                + coefficients @ gram @ coefficients
+            )
+            basis, compressed_response = _compressed_system(
+                *roots[name],
+                partial_moment,
+                partial_norm,
+            )
+            smooth_fit = _fit_smooth_term(
+                term,
+                basis,
+                compressed_response,
+                torch.ones_like(compressed_response),
+                smoothing_parameters[name],
+                control,
+                constraints=structured.constraints[name],
+                observation_count=observation_count,
+                positive_weight_count=positive_weight_count,
+            )
+            coefficients[block] = smooth_fit.coefficient
+            smoothing_parameters[name] = smooth_fit.smoothing_parameter
+            smoothing_iterations[name] += smooth_fit.smoothing_iterations
+            effective_degrees_of_freedom[name] = (
+                smooth_fit.effective_degrees_of_freedom
+            )
+            difference = smooth_fit.coefficient - old_coefficient
+            change = change + (
+                difference @ gram[block, block] @ difference
+            ).clamp_min(0.0) / weight_sum
+
+        smooth_coefficients = coefficients.clone()
+        smooth_coefficients[linear] = 0.0
+        denominator = smooth_coefficients @ gram @ smooth_coefficients
+        if denominator <= 0:
+            relative_change = 0.0 if change <= 0 else float("inf")
+        else:
+            relative_change = float(torch.sqrt(change / denominator))
+        if relative_change <= control.backfitting_tolerance:
+            break
+
+    return _AdditiveFitResult(
+        linear_coefficient=coefficients[linear].clone(),
+        smooth_coefficients={
+            name: coefficients[block].clone()
+            for name, block in structured.smooth_slices.items()
+        },
+        iterations=iteration,
+        smooth_edf=effective_degrees_of_freedom,
+        smoothing_parameters=smoothing_parameters,
+        smoothing_iterations=smoothing_iterations,
+    )
+
+
+def _scaled_cholesky(gram: Tensor) -> tuple[Tensor, Tensor]:
+    """Factor a linear-block crossproduct after unit-diagonal scaling."""
+    message = "weighted least-squares design matrix is rank deficient"
+    diagonal = gram.diagonal()
+    if bool((diagonal <= 0).any()):
+        raise ValueError(message)
+    scale = diagonal.rsqrt()
+    scaled = scale.unsqueeze(1) * gram * scale.unsqueeze(0)
+    tolerance = 10.0 * torch.finfo(gram.dtype).eps * gram.shape[0]
+    if float(torch.linalg.eigvalsh(scaled)[0]) <= tolerance:
+        raise ValueError(message)
+    return torch.linalg.cholesky(scaled), scale
+
+
+def _gram_root(gram: Tensor) -> tuple[Tensor, Tensor]:
+    """Return ``R`` and ``R^{-T}`` with ``R.T @ R`` equal to a PSD matrix."""
+    eigenvalues, eigenvectors = torch.linalg.eigh(gram)
+    tolerance = (
+        torch.finfo(gram.dtype).eps
+        * gram.shape[0]
+        * eigenvalues[-1].clamp_min(0.0)
+    )
+    positive = eigenvalues > tolerance
+    singular_values = torch.where(
+        positive, eigenvalues, torch.zeros_like(eigenvalues)
+    ).sqrt()
+    inverse = torch.where(
+        positive,
+        singular_values.clamp_min(torch.finfo(gram.dtype).tiny).reciprocal(),
+        torch.zeros_like(singular_values),
+    )
+    return (
+        singular_values.unsqueeze(1) * eigenvectors.mT,
+        inverse.unsqueeze(1) * eigenvectors.mT,
+    )
+
+
+def _compressed_system(
+    root: Tensor,
+    inverse_root: Tensor,
+    moment: Tensor,
+    response_norm: Tensor,
+) -> tuple[Tensor, Tensor]:
+    """Return a small unweighted system with an equivalent residual norm.
+
+    The last row has a zero design and carries the part of the response that
+    is orthogonal to the term, so residual-based criteria are unchanged.
+    """
+    projected = inverse_root @ moment
+    remainder = (response_norm - projected.square().sum()).clamp_min(0.0).sqrt()
+    return (
+        torch.cat((root, root.new_zeros((1, root.shape[1])))),
+        torch.cat((projected, remainder.unsqueeze(0))),
+    )
+
+
 def _fit_smooth_term(
     term: SmoothTerm,
     basis: Tensor,
@@ -967,7 +1280,18 @@ def _fit_smooth_term(
     control: RSControl | CGControl,
     *,
     constraints: Tensor,
+    observation_count: int | None = None,
+    positive_weight_count: int | None = None,
 ) -> _SmoothFitResult:
+    """Fit one penalized term.
+
+    The two counts replace those of ``basis`` and ``weights`` when these hold
+    a compressed system with the same normal equations and residual norm.
+    """
+    if observation_count is None:
+        observation_count = basis.shape[0]
+    if positive_weight_count is None:
+        positive_weight_count = int(torch.count_nonzero(weights))
     penalties = term.penalty_matrices()
     if len(penalties) > 1:
         if term.estimates_smoothing_parameter:
@@ -1023,6 +1347,7 @@ def _fit_smooth_term(
                 criterion_penalty=term.criterion_penalty,
                 starting_smoothing_parameter=starting_smoothing_parameter,
                 control=control,
+                observation_count=observation_count,
             )
         if term.smoothing_method == "ML":
             if starting_smoothing_parameter <= 1e-7 or (
@@ -1038,6 +1363,7 @@ def _fit_smooth_term(
                     term.penalty_nullity,
                     starting_smoothing_parameter,
                     control,
+                    positive_weight_count,
                 )
         else:
             raise NotImplementedError(
@@ -1074,6 +1400,7 @@ def _select_smoothing_parameter_by_criterion(
     criterion_penalty: float,
     starting_smoothing_parameter: float,
     control: RSControl | CGControl,
+    observation_count: int,
 ) -> _SmoothFitResult:
     """Minimize the local GAIC or GCV criterion used by ``gamlss.pb()``."""
 
@@ -1089,10 +1416,10 @@ def _select_smoothing_parameter_by_criterion(
         residual_sum_of_squares = float((weights * (response - fitted).square()).sum())
         if method == "GAIC":
             return residual_sum_of_squares + criterion_penalty * float(edf)
-        denominator = basis.shape[0] - criterion_penalty * float(edf)
+        denominator = observation_count - criterion_penalty * float(edf)
         if denominator == 0:
             return float("inf")
-        return basis.shape[0] * residual_sum_of_squares / denominator**2
+        return observation_count * residual_sum_of_squares / denominator**2
 
     log_smoothing_parameter, iterations = _brent_minimize(
         objective,
@@ -1319,10 +1646,10 @@ def _estimate_ml_smoothing_parameter(
     penalty_nullity: int,
     starting_smoothing_parameter: float,
     control: RSControl | CGControl,
+    positive_weight_count: int,
 ) -> _SmoothFitResult:
     """Apply the variance-component ML update used by ``gamlss.pb()``."""
     smoothing_parameter = starting_smoothing_parameter
-    positive_weight_count = int(torch.count_nonzero(weights))
 
     for iteration in range(1, control.max_smoothing_iterations + 1):
         coefficient = _penalized_least_squares(
@@ -1469,6 +1796,7 @@ def _validate_classical_inputs(
     smooth_covariates: Mapping[str, Mapping[str, Tensor]] | None,
     *,
     algorithm: str,
+    evaluate_predictors: bool = True,
 ) -> None:
     if response.ndim != 1:
         raise ValueError(
@@ -1502,4 +1830,24 @@ def _validate_classical_inputs(
             raise ValueError(
                 f"design matrix for {parameter!r} must match response dtype and device"
             )
-    model.linear_predictors(design_matrices, smooth_covariates=smooth_covariates)
+    if evaluate_predictors:
+        model.linear_predictors(
+            design_matrices,
+            smooth_covariates=smooth_covariates,
+        )
+        return
+    # One row exercises the same structural checks without building full bases.
+    model.linear_predictors(
+        {name: matrix[:1] for name, matrix in design_matrices.items()},
+        smooth_covariates={
+            parameter: {name: values[:1] for name, values in terms.items()}
+            for parameter, terms in (smooth_covariates or {}).items()
+        },
+    )
+    for parameter, terms in (smooth_covariates or {}).items():
+        for name, values in terms.items():
+            if values.shape[0] != response.numel():
+                raise ValueError(
+                    f"smooth covariate {name!r} for {parameter!r} must have one "
+                    "row per observation"
+                )

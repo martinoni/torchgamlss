@@ -218,8 +218,9 @@ next-session handoff are recorded in [`PROJECT_STATE.md`](PROJECT_STATE.md).
   bootstrap (CUDA test written, not yet executed)
 - [x] Low-level discretized marginal bases, structured crossproducts, and a
   penalized solver, exact against the dense design on CPU
-- [ ] Discretized execution inside RS, CG, and LAML fitting, with CUDA
-  benchmarks
+- [x] Opt-in discretized RS fitting with the same iterations as the dense
+  path, including automatic `pb()` smoothing selection
+- [ ] Discretized CG and LAML fitting, with CUDA benchmarks
 - [ ] Unconditional covariance including log-smoothing-parameter uncertainty
 - [ ] Basis-dimension, concurvity, rank, and conditioning diagnostics
 - [ ] Cross-validation and rolling-origin model validation
