@@ -92,6 +92,10 @@ Development cycle toward the third alpha release.
 
 ### Fixed
 
+- The LAML criterion no longer jumps when smoothing parameters differ by many
+  orders of magnitude, and the first outer step no longer clamps them to their
+  bounds. Affected fits stopped away from the optimum with
+  `outer_converged=False`.
 - The inner LAML Newton iteration no longer stalls when its predicted
   decrease is below the rounding error of the objective. Such stalls moved
   the criterion to first order and made finite-difference outer Hessians
