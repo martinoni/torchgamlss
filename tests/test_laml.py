@@ -1,6 +1,7 @@
 import math
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 import pytest
 import torch
@@ -4841,3 +4842,66 @@ def test_formula_logno_laml_runs_on_cuda():
         parameter.device.type == "cuda"
         for parameter in result.fitted_parameters.values()
     )
+
+
+def test_criterion_is_continuous_for_very_different_lambdas():
+    """The penalty rank must not depend on the smoothing parameters."""
+    generator = np.random.default_rng(1)
+    count = 300
+    frame = pd.DataFrame(
+        {name: generator.integers(0, 20, count) / 19 for name in ("x", "z", "v")}
+    )
+    frame["w"] = generator.normal(size=count)
+    frame["o"] = 0.1 * generator.normal(size=count)
+    effect = np.sin(6 * frame.x) * np.cos(4 * frame.z) + 0.2 * frame.w
+    frame["y"] = effect + np.exp(-1 + 0.5 * frame.v) * generator.normal(size=count)
+    objectives = []
+    ranks = set()
+    for value in np.linspace(-20.0, -12.0, 9):
+        smoothing = f"({np.exp(9.0)}, {np.exp(value)})"
+        model = GAMLSS.from_formula(
+            Normal(),
+            {
+                "mu": f"y ~ te(x, z, intervals=(3, 3), lambda_={smoothing})",
+                "sigma": "~ 1",
+            },
+            frame,
+        )
+        result = model.fit_laml_data(frame)
+        objectives.append(float(result.objective))
+        ranks.add(result.combined_penalty_rank)
+    assert len(ranks) == 1
+    # A rank change would add at least log(2 pi) / 2 to a single step.
+    assert np.abs(np.diff(objectives, n=2)).max() < 0.5
+
+
+def test_large_initial_gradient_does_not_clamp_lambdas():
+    generator = np.random.default_rng(1)
+    count = 800
+    frame = pd.DataFrame(
+        {name: generator.integers(0, 50, count) / 49 for name in ("x", "z", "v")}
+    )
+    frame["y"] = (
+        np.sin(6 * frame.x) * np.cos(5 * frame.z)
+        + 0.5 * np.cos(7 * frame.v)
+        + 0.3 * generator.normal(size=count)
+    )
+    model = GAMLSS.from_formula(
+        Normal(),
+        {
+            "mu": (
+                "y ~ te(x, z, intervals=(3, 3), initial_lambda_=(500, 500))"
+                " + tp(v, k=8)"
+            ),
+            "sigma": "~ 1",
+        },
+        frame,
+    )
+    result = model.fit_laml_data(frame)
+    assert result.outer_converged
+    assert result.boundary_status == ("interior",) * 3
+    steps = [entry.log_smoothing_parameters for entry in result.history]
+    assert max(
+        float((after - before).abs().max())
+        for before, after in zip(steps[:-1], steps[1:], strict=True)
+    ) <= 3.0 + 1e-9

@@ -15,6 +15,10 @@ if TYPE_CHECKING:
     from torchgamlss.model import GAMLSS
 
 
+# Largest change of any log smoothing parameter in one outer iteration.
+_MAXIMUM_OUTER_STEP = 3.0
+
+
 class _NonFiniteLikelihoodError(RuntimeError):
     """Signal a domain-invalid likelihood proposal to the line search."""
 
@@ -295,7 +299,70 @@ class _NormalProfileEvaluator:
         self.mu_count = mu_design.shape[1]
         self.free_indices = tuple(index for index, free in enumerate(estimated) if free)
         self.fixed_log_parameters = initial_smoothing_parameters.log()
+        self._prepare_penalty_range()
         self.cache: dict[tuple[float, ...], _ProfileEvaluation] = {}
+
+    def _prepare_penalty_range(self) -> None:
+        """Fix the combined penalty range, which no positive lambda changes.
+
+        Deciding the rank again at every lambda from a numerical threshold
+        makes the criterion jump when the lambdas differ by many orders of
+        magnitude.
+        """
+        roots = []
+        normalized = torch.zeros_like(self.transform.mT @ self.transform)
+        for penalty in self.penalty_matrices:
+            component = _symmetrize(self.transform.mT @ penalty @ self.transform)
+            eigenvalues, eigenvectors = torch.linalg.eigh(component)
+            retained = eigenvalues > _matrix_tolerance(component)
+            roots.append(
+                eigenvalues[retained].sqrt().unsqueeze(1)
+                * eigenvectors[:, retained].mT
+            )
+            scale = component.abs().max()
+            if float(scale) > 0:
+                normalized = normalized + component / scale
+        eigenvalues, eigenvectors = torch.linalg.eigh(_symmetrize(normalized))
+        self.penalty_range = eigenvectors[
+            :, eigenvalues > _matrix_tolerance(normalized)
+        ]
+        self.projected_penalty_roots = tuple(
+            root @ self.penalty_range for root in roots
+        )
+
+    def _penalty_geometry(
+        self,
+        smoothing_parameters: Tensor,
+    ) -> tuple[Tensor, Tensor]:
+        """Return the generalized log determinant and penalty pseudoinverse.
+
+        Singular values of the stacked, scaled roots keep full precision for
+        lambda ratios whose square root is representable, whereas eigenvalues
+        of the summed penalty lose the smaller terms.
+        """
+        if self.penalty_range.shape[1] == 0:
+            return (
+                smoothing_parameters.new_zeros(()),
+                torch.zeros_like(self.transform.mT @ self.transform),
+            )
+        stacked = torch.cat(
+            [
+                smoothing_parameter.sqrt() * root
+                for smoothing_parameter, root in zip(
+                    smoothing_parameters,
+                    self.projected_penalty_roots,
+                    strict=True,
+                )
+            ]
+        )
+        _, singular_values, right_vectors = torch.linalg.svd(
+            stacked,
+            full_matrices=False,
+        )
+        inverse_root = (
+            self.penalty_range @ right_vectors.mT
+        ) / singular_values
+        return 2.0 * singular_values.log().sum(), inverse_root @ inverse_root.mT
 
     def full_log_parameters(self, free_log_parameters: Tensor) -> Tensor:
         full = self.fixed_log_parameters.clone()
@@ -363,10 +430,8 @@ class _NormalProfileEvaluator:
         if float(information_eigenvalues.detach().min()) <= information_tolerance:
             raise RuntimeError("inner penalized information is not positive definite")
         log_determinant_information = information_eigenvalues.log().sum()
-        (
-            log_determinant_penalty,
-            combined_rank,
-        ) = _generalized_log_determinant(reduced_penalty)
+        log_determinant_penalty, _ = self._penalty_geometry(smoothing_parameters)
+        combined_rank = self.penalty_range.shape[1]
         unpenalized_dimension = reduced_penalty.shape[0] - combined_rank
 
         penalty_value = 0.5 * (
@@ -632,6 +697,7 @@ class _GAMLSSProfileEvaluator(_NormalProfileEvaluator):
         self.control = control
         self.free_indices = tuple(index for index, free in enumerate(estimated) if free)
         self.fixed_log_parameters = initial_smoothing_parameters.log()
+        self._prepare_penalty_range()
         self.cache: dict[
             tuple[float, ...],
             _GAMLSSProfileEvaluation,
@@ -688,10 +754,8 @@ class _GAMLSSProfileEvaluator(_NormalProfileEvaluator):
         if float(information_eigenvalues.detach().min()) <= information_tolerance:
             raise RuntimeError("inner penalized information is not positive definite")
         log_determinant_information = information_eigenvalues.log().sum()
-        (
-            log_determinant_penalty,
-            combined_rank,
-        ) = _generalized_log_determinant(reduced_penalty)
+        log_determinant_penalty, _ = self._penalty_geometry(smoothing_parameters)
+        combined_rank = self.penalty_range.shape[1]
         unpenalized_dimension = reduced_penalty.shape[0] - combined_rank
 
         penalty_value = 0.5 * (
@@ -1566,6 +1630,11 @@ def _optimize_profile(
                     dtype=response.dtype,
                     device=response.device,
                 )
+            # The first directions are unscaled gradients. A long step would
+            # clamp lambdas to their bounds, where the criterion is flat.
+            longest = float(direction.abs().max())
+            if longest > _MAXIMUM_OUTER_STEP:
+                direction = direction * (_MAXIMUM_OUTER_STEP / longest)
             accepted = False
             scale = 1.0
             trial_log_parameters = free_log_parameters
@@ -1797,7 +1866,7 @@ def _implicit_profile_gradient(
     coefficients = central.reduced_coefficients.detach()
     penalized_information = central.penalized_information.detach()
     information_inverse = torch.linalg.inv(penalized_information)
-    penalty_inverse = _symmetric_pseudoinverse(central.reduced_combined_penalty)
+    _, penalty_inverse = evaluator._penalty_geometry(smoothing_parameters)
 
     differentiable_coefficients = coefficients.requires_grad_(True)
     observed_information = torch.autograd.functional.hessian(
@@ -1929,15 +1998,6 @@ def _implicit_profile_hessian(
             second_sensitivity[:, left, right] = value
             second_sensitivity[:, right, left] = value
 
-    penalty_eigenvalues, penalty_eigenvectors = torch.linalg.eigh(
-        central.reduced_combined_penalty
-    )
-    # Positive lambdas keep the combined penalty range fixed locally. Restricting
-    # to this detached basis makes the generalized log determinant differentiable.
-    penalty_range = penalty_eigenvectors[
-        :, penalty_eigenvalues > _matrix_tolerance(central.reduced_combined_penalty)
-    ].detach()
-
     def partial_profile_objective(value: Tensor) -> Tensor:
         trial_coefficients = value[:coefficient_count]
         trial_log_parameters = value[coefficient_count:]
@@ -1963,16 +2023,12 @@ def _implicit_profile_hessian(
             create_graph=True,
         )
         trial_information = _symmetrize(observed_information + trial_penalty)
-        penalty_log_determinant = trial_coefficients.new_zeros(())
-        if penalty_range.shape[1] > 0:
-            penalty_log_determinant = torch.linalg.slogdet(
-                penalty_range.mT @ trial_penalty @ penalty_range
-            ).logabsdet
         information_log_determinant = torch.linalg.slogdet(trial_information).logabsdet
+        # The penalty log determinant depends on rho alone and is added
+        # back analytically below, through the fixed penalty geometry.
         return (
             negative_log_likelihood
             + 0.5 * trial_coefficients @ trial_penalty @ trial_coefficients
-            - 0.5 * penalty_log_determinant
             + 0.5 * information_log_determinant
         )
 
@@ -1999,6 +2055,17 @@ def _implicit_profile_hessian(
     # For z(rho) = (beta_hat(rho), rho), apply
     # d2 V / d rho2 = z' V_zz z + V_beta beta_jk.
     hessian = joint_sensitivity.mT @ partial_hessian @ joint_sensitivity
+    # The penalty log determinant depends on rho alone:
+    # d2 log|S|_+ = 1[j=k] tr(S^- D_j) - tr(S^- D_j S^- D_k).
+    _, penalty_inverse = evaluator._penalty_geometry(smoothing_parameters)
+    projected = [penalty_inverse @ component for component in free_components]
+    penalty_curvature = torch.stack(
+        [
+            torch.stack([-(left * right.mT).sum() for right in projected])
+            for left in projected
+        ]
+    ) + torch.diag(torch.stack([value.trace() for value in projected]))
+    hessian = hessian - 0.5 * penalty_curvature
     hessian = hessian + torch.einsum(
         "a,ajk->jk",
         partial_gradient[:coefficient_count],
@@ -2430,17 +2497,6 @@ def _initial_family_coefficients(
                 torch.linalg.pinv(design_matrices[parameter]) @ target
             )
     return transform.mT @ full
-
-
-def _generalized_log_determinant(matrix: Tensor) -> tuple[Tensor, int]:
-    eigenvalues = torch.linalg.eigvalsh(_symmetrize(matrix))
-    tolerance = _matrix_tolerance(matrix)
-    if float(eigenvalues.min()) < -tolerance:
-        raise RuntimeError("combined penalty is not positive semidefinite")
-    retained = eigenvalues[eigenvalues > tolerance]
-    if retained.numel() == 0:
-        return matrix.new_zeros(()), 0
-    return retained.log().sum(), retained.numel()
 
 
 def _symmetric_pseudoinverse(matrix: Tensor) -> Tensor:
